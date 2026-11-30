@@ -425,10 +425,16 @@ function setStatus() {
   $('#hDot').className = 'dot ' + (d.hr ? 'on' : d.hr_waiting || d.hr_name ? 'wait' : '');
   $('#hTxt').textContent = d.hr ? `HR ${d.hr}` : d.hr_state === 'waiting_heartbeat' ? 'Strap found, waiting for heartbeat (wet the contacts)' : d.hr_state === 'connecting' ? 'HR connecting…' : d.hr_waiting || d.hr_name ? 'HR waiting' : 'HR off';
   $('#btnHR').textContent = d.hr_name ? 'Disconnect' : d.reconnect?.hr ? 'Reconnect' : 'Connect';
+  const zs = d.shifter_name ? d.shifter_state || 'connecting' : null, gear = d.gear ?? 12;  // Zwift Ride shifters
+  $('#zDot').className = 'dot ' + ({ connected: 'on', connecting: 'wait', locked: 'wait' }[zs] || '');
+  $('#zTxt').textContent = zs === 'connected' ? `Shifters · gear ${gear}` : zs === 'locked' ? 'Shifters locked: unlock in Zwift' : zs ? 'Shifters connecting…' : gear !== 12 ? `Gear ${gear} · shifters off` : 'Shifters off';
+  $('#zTxt').title = zs === 'locked' ? d.error || '' : '';
+  $('#btnShift').textContent = zs ? 'Disconnect' : d.reconnect?.shifter ? 'Reconnect' : 'Connect';
+  $('#hGear').textContent = zs === 'connected' || gear !== 12 ? `gear ${gear}` : '';
 }
 let devKind = 'trainer';
 function openDevices(kind) {
-  devKind = kind; $('#devTitle').textContent = kind === 'trainer' ? 'Trainer (FTMS)' : 'Heart rate strap';
+  devKind = kind; $('#devTitle').textContent = { trainer: 'Trainer (FTMS)', shifter: 'Zwift Ride (left shifter)' }[kind] || 'Heart rate strap';
   $('#devList').innerHTML = ''; $('#devModal').classList.add('on'); scanDevices();
 }
 async function scanDevices() {
@@ -467,6 +473,12 @@ $('#btnHR').onclick = () => {
   else if (WEB) apiJson('/api/devices', { action: 'choose', kind: 'hr' }).catch(e => { if (!/cancel/i.test(e.message)) toast(e.message); });
   else openDevices('hr');
 };
+$('#btnShift').onclick = () => {
+  if (S?.devices?.shifter_name) apiJson('/api/devices', { action: 'disconnect', kind: 'shifter' }).catch(e => toast(e.message));
+  else if (WEB) apiJson('/api/devices', { action: 'choose', kind: 'shifter' }).catch(e => { if (!/cancel/i.test(e.message)) toast(e.message); });
+  else openDevices('shifter');
+};
+const shiftGear = d => act('shift', { d });  // toasts "Gear 13", or the +/- it became in ERG or level
 
 /* ---------- ride ---------- */
 let loadArmed = 0;
@@ -676,7 +688,8 @@ function renderRide() {
   renderAdjust(); renderUndo();
 }
 // on a course, grade mode follows the road; +/- adds an offset to it
-const gradeText = () => { const c = S?.ride?.course, g = +V.jr.g; return c ? `road ${c.grade.toFixed(1)}%${g ? ` ${g > 0 ? '+' : ''}${g.toFixed(1)}` : ''}` : `grade ${g.toFixed(1)}%`; };
+const gearText = () => { const n = S?.devices?.gear ?? 12; return n !== 12 || S?.devices?.shifter_state === 'connected' ? ` · gear ${n}` : ''; };
+const gradeText = () => { const c = S?.ride?.course, g = +V.jr.g; return (c ? `road ${c.grade.toFixed(1)}%${g ? ` ${g > 0 ? '+' : ''}${g.toFixed(1)}` : ''}` : `grade ${g.toFixed(1)}%`) + gearText(); };
 const valText = m => m === 'r' ? `resistance ${(+V.jr.r).toFixed(1)}` : m === 'w' ? `${V.jr.w} W` : gradeText();
 
 /* ---------- ride controls: change anything by hand, mid-ride ---------- */
@@ -843,6 +856,7 @@ const KEYS = {
   KeyA: () => sheet(), KeyF: e => e.shiftKey ? fullscreen() : courses.map.toggleFocus(), KeyZ: doUndo, KeyP: () => spots(),
   KeyV: () => courses.map.toggleCamera(), KeyT: () => courses.map.cycleTime(),  // the 3D world
   Comma: () => simStep(-10), Period: () => simStep(10),  // simulated trainer power
+  Semicolon: () => shiftGear(-1), Quote: () => shiftGear(1),  // virtual gear, like the Zwift Ride shifters
   KeyG: () => courses.map.toggleFog(), KeyM: () => courses.map.toggleSound(), KeyK: () => courses.map.cycleKit(),
 };
 function onKey(e) {

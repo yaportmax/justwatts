@@ -59,7 +59,7 @@ class BleHost {
   cancelSelect() { if (this.selCb) this.finishSelect(''); if (this.choosing && !this.choosing.auto) this.toPage('chooser', { done: true }); }
   pick(id) { if (this.choosing && !this.choosing.auto) this.finishSelect(id); }
 
-  // kind: 'trainer' | 'hr'. auto: a remembered device id (no chooser). Resolves { ok, error, state }.
+  // kind: 'trainer' | 'hr' | 'shifter'. auto: a remembered device id (no chooser). Resolves { ok, error, state }.
   async choose(kind, { auto = null } = {}) {
     if (!this.win || !this.ready) return { ok: false, error: 'Bluetooth is starting, try again in a moment.', state: this.state };
     if (this.choosing) {
@@ -79,7 +79,7 @@ class BleHost {
   }
   command(c) {
     if (!this.win || this.win.isDestroyed()) return;
-    if (c.op === 'disconnect') this.remember(c.arg === 'hr' ? 'hr' : 'trainer', null);
+    if (c.op === 'disconnect') this.remember(['hr', 'shifter'].includes(c.arg) ? c.arg : 'trainer', null);
     this.win.webContents.send('host-cmd', c);
   }
 
@@ -88,16 +88,16 @@ class BleHost {
     if (!this.ready || this.choosing || this.autoBusy) return;
     this.autoBusy = true;
     try {
-      for (const kind of ['trainer', 'hr']) {
+      for (const kind of ['trainer', 'hr', 'shifter']) {
         const id = this.ids[kind], s = this.state;
         if (!id || !s) continue;
-        const linked = kind === 'trainer' ? s.mode !== 'none' : !!s.hrDev;
+        const linked = kind === 'trainer' ? s.mode !== 'none' : kind === 'hr' ? !!s.hrDev : !!s.shifterDev;
         if (linked || this.choosing) continue;
         await this.choose(kind, { auto: id });
       }
     } finally { this.autoBusy = false; }
   }
-  loadIds() { try { return { trainer: null, hr: null, ...JSON.parse(fs.readFileSync(this.file, 'utf8')) }; } catch { return { trainer: null, hr: null }; } }
+  loadIds() { try { return { trainer: null, hr: null, shifter: null, ...JSON.parse(fs.readFileSync(this.file, 'utf8')) }; } catch { return { trainer: null, hr: null, shifter: null }; } }
   remember(kind, id) { this.ids[kind] = id; try { fs.writeFileSync(this.file, JSON.stringify(this.ids)); } catch {} }
 }
 

@@ -101,7 +101,7 @@ export class Engine {
   control(action, body = {}) {
     const fn = { load: this.load, start: this.start, pause: this.togglePause, hold: this.hold, resume: this.resumeRide, skip: this.skip, back: this.back, end: this.finish,
       adjust: this.adjust, mode: this.setMode, intensity: this.setIntensity, free: this.setFree, target: this.setTarget, save: this.saveCopy,
-      dismiss: () => { this.notice = null; }, edit: b => this.edit(b.edit || {}), road: this.road, draft: this.setDraft }[action];
+      dismiss: () => { this.notice = null; }, edit: b => this.edit(b.edit || {}), road: this.road, draft: this.setDraft, shift: this.shiftCmd }[action];
     if (!fn) throw new Error(`unknown action ${action}`);
     this.did = null;
     let res = fn.call(this, body) || {};
@@ -119,6 +119,7 @@ export class Engine {
   load(body) {
     const w = body.workout, c = body.course ? checkRideCourse(body.course) : null;
     if (this.ride?.started) this.finish();
+    this.hub.setGear?.(12);  // every ride starts in the neutral gear
     const ftp = +(this.settings().ftp || 200);
     const r = w ? new Ride(w.name, w.text, !!w.test, ftp) : new Ride(c ? c.name : 'Just ride', '', false, ftp);
     r.setCourse(c); this.ride = r;
@@ -183,6 +184,21 @@ export class Engine {
     else r.jr.w = Math.max(30, Math.min(1500, r.jr.w + d * 5));
     this.applyTarget(); this.changed(this.jrText(m));
   }
+  // one gear harder (d: 1) or easier (d: -1), as the Zwift Ride shifters do: the virtual gear when riding by grade,
+  // else the same as +/-
+  shiftCmd(body) {
+    const d = +body.d; if (d !== 1 && d !== -1) throw new Error('d must be 1 or -1');
+    const sim = (this.hub.wantCmd || { k: 'sim' }).k === 'sim', g0 = this.hub.gear ?? 12;
+    this.hub.shift(d); this.shifts();
+    return sim ? { detail: `Gear ${Math.max(1, Math.min(24, g0 + d))}` } : {};
+  }
+  // shifter presses the hub could not use as gears (ERG, level): one +/- each
+  shifts() {
+    const h = this.hub;
+    if (h.shiftId !== this.shiftHub) { this.shiftHub = h.shiftId; this.shiftSeen = h.shiftNet || 0; return; }  // a new hub: start counting
+    const n = (h.shiftNet || 0) - this.shiftSeen; this.shiftSeen += n;
+    for (let i = 0; i < Math.min(Math.abs(n), 10); i++) { try { this.adjust({ dir: n > 0 ? 1 : -1 }); } catch { break; } }  // FTP test: fixed
+  }
   setMode(body) {  // free ride: m = g|w|r; workout: m = e (ERG follows the plan), g or r (ERG off)
     const r = this.ride; if (!r) return; let m = body.m;
     if (r.steps) { if (m === 'w') m = 'e'; if (!['e', 'g', 'r'].includes(m)) throw new Error('m must be e (ERG), g (grade) or r (level)'); r.jr.wm = m; }
@@ -225,7 +241,7 @@ export class Engine {
   finish() {
     const r = this.ride; if (!r) return;
     if (r.acc?.p.length) { this.log(lineStepEnd(r.acc)); r.acc = null; }
-    this.log(lineRideEnd(r.el)); this.ride = null; this.hub.want({ k: 'sim', g: 0 }); this.saveFn(null);
+    this.log(lineRideEnd(r.el)); this.ride = null; this.hub.want({ k: 'sim', g: 0 }); this.hub.setGear?.(12); this.saveFn(null);
     if (r.course?.open) r.course = ridden(r.course, r.cs.d);
     if (r.samples.length < 10) { this.notice = 'Ride too short, not saved'; this.lastFinished = null; return { saved: false }; }
     const p = r.payload(); this.archiveFn(p);
@@ -320,6 +336,7 @@ export class Engine {
     const h = this.hub, d = h.r, now = this.clock();
     if (h.mode === 'sim') this.simStep(); else if (now - d.last > 3) { d.power = d.cadence = d.speed = 0; }
     this.pHist = [...this.pHist, d.power].slice(-3);
+    this.shifts();
     const r = this.ride;
     if (r?.started) {
       const pedaling = d.cadence > 0 || d.power > 0 || (!!r.course && r.cs.v > 0.5);  // coasting downhill on a course still moves

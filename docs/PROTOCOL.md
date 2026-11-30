@@ -42,7 +42,7 @@ curl -s -H "Authorization: Bearer $(cat ~/.justwatts/token)" http://127.0.0.1:87
 | GET | `/api/ride/course` | page/token | | `{course, d}`: the ride's whole course and the metres ridden (an open-world page rebuilds its road plan from it) |
 | GET/POST | `/api/settings` | none / page/token | partial settings | `{settings, stored, garmin}` |
 | GET | `/api/devices` | none | | device status |
-| POST | `/api/devices` | page/token | `{action: scan\|connect\|disconnect\|sim, kind: trainer\|hr, address?, name?, on?, timeout?}` | status, or `{devices: [{address, name, rssi}]}` for scan; `503` when Bluetooth is off |
+| POST | `/api/devices` | page/token | `{action: scan\|connect\|disconnect\|sim, kind: trainer\|hr\|shifter, address?, name?, on?, timeout?}` | status, or `{devices: [{address, name, rssi}]}` for scan; `503` when Bluetooth is off |
 | GET | `/api/rides` | none | | `{rides: [{id, name, start, time_s, avg_w, np, if, tss, kJ, avg_hr, best: {1m, 5m, 20m}, ftp, ftp_estimate, garmin, ...}]}` newest first |
 | GET | `/api/rides/<id>` | none | | ride payload |
 | GET | `/api/rides/<id>/detail` | none | | `{summary, best, power_zones_s, hr_zones_s, laps: [...], garmin, strava, description, ftp_estimate?}` |
@@ -78,7 +78,8 @@ gets them now, default the current step; free ride: ERG watts), `mode {m}` (free
 workout `e` = ERG follows the plan, `g` or `r` = ERG off, the rider sets grade or level and the plan
 still shows and records its target), `free {m: g|w|r, value}` (grade %, ERG watts or FTMS level
 0..25; in a workout `g` or `r` only), `edit {edit: {...}}` (see Edits below), `dismiss` (clears
-`notice`).
+`notice`), `shift {d: 1|-1}` (one virtual gear harder or easier when the trainer rides by grade,
+else the same as `adjust`; Zwift Ride shifters do the same, see Shifters below).
 
 Free steps and a flat finish (`afterWorkout: grade0`) ride by grade, and +/- moves that grade.
 FTP tests refuse `adjust` and `intensity` in ERG (their targets are fixed).
@@ -170,6 +171,7 @@ move with their steps. Each edit writes an `EDIT ...` event line.
 ```
 
 - `devices.trainer`: `none`, `wait` (connecting or reconnecting), `ble`, `sim`.
+- `devices.shifter_name`, `devices.shifter_state` (`connecting`, `connected`, `locked`), `devices.gear` (1..24, 12 neutral).
 - `ride` is null when nothing is loaded. `mode`: `workout`, `erg` or `grade` (free ride).
 - `steps` is the live list after overrides and edits; `start_w`/`end_w` are resolved watts;
   `override_w` is set on a step whose target was changed.
@@ -227,7 +229,7 @@ and `cs` (`{d, v, up, end}`: metres ridden, m/s, metres climbed, finished).
 - Each ride carries its own event lines (`events`) into the archive.
 - Garmin upload status lives in `rides/meta/<id>.json`. With auto-upload on, the server uploads when
   the ride ends, even with no page open.
-- `devices.json` remembers the trainer and strap; the server reconnects at start and after every
+- `devices.json` remembers the trainer, strap and shifters; the server reconnects at start and after every
   drop, until you press Disconnect.
 - `settings.json` holds FTP, weight (kg), units (`imperial` or `metric`, display only), HR zones
   (`hrZonesSrc`: `default`, `manual` or `garmin`), cadence range and Garmin auto-upload.
@@ -249,3 +251,16 @@ maps SteadyState, Ramp/Warmup/Cooldown, IntervalsT, FreeRide/MaxEffort.
   simulation `0x11 <wind s16> <grade s16 0.01%> <crr 0.0001> <cw 0.01>`. Only the latest wanted
   command is sent. A "control not permitted" response triggers a new control request and a resend.
 - Heart Rate service `0x180D`, measurement `0x2A37`.
+
+## Shifters (Zwift Ride)
+
+- Connect to the left controller only (manufacturer data company `0x094A`, first byte `0x08`; the right
+  one is `0x07`): it reports both sides. Service `0xFC82` (older firmware `00000001-19ca-4651-86e5-fa29dcdd09d1`).
+- Subscribe to `...0002` (notify, button reports) and `...0004` (indicate), then write `RideOn` to `...0003`
+  without response. A report is `0x23` + protobuf: field 1 `ButtonMap` (varint, a bit is 0 while its
+  button is held). Left shifter `0x100`/`0x200` = one gear easier, right `0x1000`/`0x2000` = harder,
+  counted on press, not on repeated reports.
+- Firmware 1.3 and newer hides the service until the Zwift app unlocks it (about 24 h): state `locked`.
+- Virtual gears: 24, ratio 0.75..5.49 evenly spaced (about 9 % a gear), 12 neutral. A grade command in
+  gear k times neutral sends grade × k, crr × k, cw × k³ (crr and cw are one byte: they clamp), so neutral
+  sends exactly the plain bytes. ERG and level commands ignore the gear; there a press is one +/-.

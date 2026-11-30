@@ -407,8 +407,8 @@ class Handler(SimpleHTTPRequestHandler):
     def devices(self, body: dict):
         hub = self.server.hub
         action, kind = body.get("action"), body.get("kind", "trainer")
-        if kind not in ("trainer", "hr"):
-            return self.send_json(400, {"error": "kind must be trainer or hr"})
+        if kind not in ("trainer", "hr", "shifter"):
+            return self.send_json(400, {"error": "kind must be trainer, hr or shifter"})
         try:
             if action == "scan":
                 return self.send_json(200, {"devices": hub.scan(kind, float(body.get("timeout", 5)))})

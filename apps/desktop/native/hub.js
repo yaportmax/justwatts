@@ -52,8 +52,8 @@ function chooser() {
   addEventListener('keydown', e => { if (e.key === 'Escape' && m.classList.contains('on')) { e.stopPropagation(); close(''); } }, true);
   N.onChooser(({ kind, devices, done }) => {
     if (done) { m.classList.remove('on'); return; }
-    m.querySelector('#btTitle').textContent = kind === 'hr' ? 'Heart rate strap' : 'Trainer';
-    m.querySelector('#btHint').textContent = kind === 'hr' ? 'Not listed? Wet the strap and put it on.' : 'Not listed? Pedal to wake it.';
+    m.querySelector('#btTitle').textContent = { hr: 'Heart rate strap', shifter: 'Zwift Ride shifters' }[kind] || 'Trainer';
+    m.querySelector('#btHint').textContent = { hr: 'Not listed? Wet the strap and put it on.', shifter: 'Not listed? Press a button on the left shifter to wake it.' }[kind] || 'Not listed? Pedal to wake it.';
     list.innerHTML = devices.length ? devices.map(d => `<button data-id="${esc(d.id)}"><span>${esc(d.name || 'Unnamed device')}</span></button>`).join('') : '<div class="hint">Searching…</div>';
     m.classList.add('on');
   });

@@ -10,6 +10,7 @@ export function hostSnapshot(hub) {
   const now = hub.clock(), r = hub.r;
   return {
     mode: hub.mode, trainer: hub.trainer ? (hub.trainer.name || 'Trainer') : null, hrDev: hub.hrDev ? (hub.hrDev.name || 'Heart rate') : null,
+    shifterDev: hub.shifterDev ? (hub.shifterDev.name || 'Zwift Ride') : null, shifterState: hub.shifterState, gear: hub.gear, shiftNet: hub.shiftNet, shiftId: hub.shiftId,
     hrConnected: hub.hrConnected, hrState: hub.hrState, error: hub.error, remembered: { ...hub.remembered }, wantCmd: hub.wantCmd,
     r: { power: r.power, cadence: r.cadence, speed: r.speed, hr: r.hr, hrSrc: r.hrSrc, lastAge: r.last ? now - r.last : FAR, hrLastAge: r.hrLast ? now - r.hrLast : FAR },
   };
@@ -18,11 +19,13 @@ export function hostSnapshot(hub) {
 // host side: commands from the page (choose runs separately, inside a user gesture)
 export function hostCommand(hub, c) {
   if (c.op === 'want') hub.want(c.arg);
-  else if (c.op === 'disconnect') hub.disconnect(c.arg === 'hr' ? 'hr' : 'trainer');
+  else if (c.op === 'shift') hub.shift(c.arg === 1 ? 1 : c.arg === -1 ? -1 : 0);
+  else if (c.op === 'gear') hub.setGear(c.arg);
+  else if (c.op === 'disconnect') hub.disconnect(['hr', 'shifter'].includes(c.arg) ? c.arg : 'trainer');
 }
 
 export async function hostChoose(hub, kind) {
-  try { await hub.choose(kind === 'hr' ? 'hr' : 'trainer'); return { ok: true, state: hostSnapshot(hub) }; }
+  try { await hub.choose(['hr', 'shifter'].includes(kind) ? kind : 'trainer'); return { ok: true, state: hostSnapshot(hub) }; }
   catch (e) { return { ok: false, error: String(e?.message || e), state: hostSnapshot(hub) }; }
 }
 
@@ -41,6 +44,8 @@ export function desktopHubClass(WebHub, native) {
       const now = this.clock(), r = this.r, x = s.r || {};
       this.remembered = s.remembered || this.remembered;
       this.hrDev = s.hrDev ? { name: s.hrDev } : null; this.hrConnected = !!s.hrConnected; this.hrState = s.hrState ?? null;
+      this.shifterDev = s.shifterDev ? { name: s.shifterDev } : null; this.shifterState = s.shifterState ?? null;
+      if (s.gear != null) this.gear = s.gear; if (s.shiftNet != null) this.shiftNet = s.shiftNet; if (s.shiftId) this.shiftId = s.shiftId;
       if (this.mode === 'sim') return;  // the simulated trainer lives in the page (the engine drives it)
       this.mode = s.mode; this.trainer = s.trainer ? { name: s.trainer } : null; this.error = s.error ?? null;
       if (x.lastAge < FAR) { r.power = x.power; r.cadence = x.cadence; r.speed = x.speed; r.last = now - x.lastAge; }
@@ -55,6 +60,8 @@ export function desktopHubClass(WebHub, native) {
     }
     disconnect(kind) { native.command('disconnect', kind); super.disconnect(kind); }
     want(cmd) { this.wantCmd = cmd; native.command('want', cmd); }
+    shift(steps) { native.command('shift', steps > 0 ? 1 : -1); }  // the host owns the gear
+    setGear(n) { this.gear = n; native.command('gear', n); }
     pump() {}
   };
 }

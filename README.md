@@ -37,6 +37,8 @@ No trainer? `justwatts simulate` starts a workout on the server's fake trainer; 
   .zwo import and export, an FTP ramp test.
 - **Ride modes**: structured ERG workouts, free ride by grade (simulation), ERG watts or FTMS
   resistance level. When the plan ends you keep riding free until you press End.
+- **Zwift Ride shifters**: 24 virtual gears on a one-gear trainer (left easier, right harder) when
+  riding by grade; in ERG or level mode they work as −/+. Keys `;` `'` do the same without shifters.
 - **Manual control mid-ride**: intensity, segment watts and time, the rest of the plan, trainer
   mode, in one or two taps (see [Ride controls](#ride-controls)).
 - **Ride screen** on one page: power, target, distance (and climb on a course), cadence against your
@@ -80,6 +82,7 @@ and intensity, watts, segment time, length, trainer mode and settings can be und
 | Back (restart segment; in its first 10 s, the previous one), Skip | bar | ← → |
 | Segment time ±1 min (±30 s in Adjust) | bar | [ ] |
 | Segment watts ±5/±10 | Adjust | - = |
+| Virtual gear easier, harder (riding by grade; otherwise the same as −/+). Zwift Ride shifters do the same | Zwift Ride | ; ' |
 | Intensity presets, reset to 100 % | Adjust | |
 | Workout length ±5 min | Adjust | |
 | Trainer: ERG, or ERG off by grade or level (the plan keeps showing) | Adjust | 1 2 3 |
@@ -92,7 +95,7 @@ and intensity, watts, segment time, length, trainer mode and settings can be und
 | Open world: go to another spot, the ride goes on | bar (Spots) | P |
 | Full screen | bar | Shift F |
 | Undo, Save, End (two taps) | bar | Z, S |
-| Reconnect trainer or HR | header | |
+| Reconnect trainer, HR or shifters | header | |
 
 `?` shows the keys. Free segments and a flat finish ride by grade, and −/+ moves it. FTP tests keep
 their targets.

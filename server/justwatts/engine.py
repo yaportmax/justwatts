@@ -125,6 +125,7 @@ class RideEngine:
         self.changed = threading.Condition(self.lock)
         self.ride: Ride | None = None
         self.p_hist: list[float] = []
+        self.shift_seen = getattr(hub, "shift_net", 0)  # shifter presses already turned into +/-
         self.last_finished: dict | None = None  # {id, name, samples, ts, saved}
         self.last_saved: dict | None = None
         self.on_finish: Callable[[dict], None] | None = None  # server hook (auto Garmin upload)
@@ -332,7 +333,7 @@ class RideEngine:
                   "dismiss": self.dismiss, "resume": self.resume_ride, "hold": self.hold,
                   "intensity": self.set_intensity, "free": self.set_free, "target": self.set_target,
                   "save": self.save_copy, "edit": lambda b: self.edit(b.get("edit") or {}), "road": self.road,
-                  "draft": self.set_draft}.get(action)
+                  "draft": self.set_draft, "shift": self.shift}.get(action)
             if not fn:
                 raise ValueError(f"unknown action {action!r}")
             self._did = None
@@ -359,6 +360,8 @@ class RideEngine:
         c = check_ride_course(body["course"]) if body.get("course") else None
         if self.ride and self.ride.started:
             self.finish({})
+        if hasattr(self.hub, "set_gear"):
+            self.hub.set_gear(12)  # every ride starts in the neutral gear
         ftp = int(self.settings().get("ftp") or 200)
         try:
             r = Ride(w["name"], w["text"], bool(w.get("test")), ftp) if w else Ride(c["name"] if c else "Just ride", "", False, ftp)
@@ -615,6 +618,8 @@ class RideEngine:
         if r.course and r.course.get("open"):
             r.course = ridden(r.course, r.cs["d"])
         self.hub.want({"k": "sim", "g": 0})
+        if hasattr(self.hub, "set_gear"):
+            self.hub.set_gear(12)
         self.clear_saved()
         if len(r.samples) < 10:
             self.notice = "Ride too short, not saved"
@@ -811,6 +816,7 @@ class RideEngine:
             elif now - d.last > 3:
                 d.power = d.cadence = d.speed = 0
             self.p_hist = (self.p_hist + [d.power])[-3:]
+            self._shifts()
             r = self.ride
             if r and r.started:
                 # coasting downhill on a course still moves: only a stop pauses
@@ -844,6 +850,28 @@ class RideEngine:
                     self.log_event(("PAUSED (stopped pedaling)" if r.auto else "PAUSED") if r.paused else "RESUMED")
                 self.apply_target()
             self._bump()
+
+    def shift(self, body: dict):
+        """One gear harder (d: 1) or easier (d: -1), as the Zwift Ride shifters do: the virtual gear when
+        riding by grade, else the same as +/-."""
+        d = int(body.get("d") or 0)
+        if d not in (-1, 1):
+            raise ValueError("d must be 1 or -1")
+        sim = (self.hub.wanted_cmd or {"k": "sim"})["k"] == "sim"
+        g0 = getattr(self.hub, "gear", 12)
+        self.hub.shift(d)
+        self._shifts()
+        return {"detail": f"Gear {max(1, min(24, g0 + d))}"} if sim else {}
+
+    def _shifts(self) -> None:
+        """Shifter presses the hub could not use as gears (ERG, level): one +/- each."""
+        n = getattr(self.hub, "shift_net", 0) - self.shift_seen
+        self.shift_seen += n
+        for _ in range(min(abs(n), 10)):
+            try:
+                self.adjust({"dir": 1 if n > 0 else -1})
+            except ValueError:  # FTP test: intensity is fixed
+                break
 
     _draft: tuple[float, float] = (0.0, 0.0)  # open world: (share of air drag taken away, clock it lapses at)
 

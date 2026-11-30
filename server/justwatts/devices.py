@@ -27,6 +27,15 @@ class HRNotReady(Exception):
     """The strap is connected but does not offer the heart rate service yet."""
 
 
+class ShifterLocked(Exception):
+    """A Zwift Ride on newer firmware hides its service until the Zwift app unlocks it (for about a day)."""
+
+
+SHIFTER_LOCKED = ("Zwift Ride locked. Open the Zwift app (free login), pair the Ride there, close Zwift, "
+                  "then it connects here for about 24 hours.")
+KINDS = ("trainer", "hr", "shifter")
+
+
 class Readings:
     def __init__(self):
         self.power = 0.0
@@ -54,6 +63,11 @@ class DeviceHub:
         self.hr: dict | None = None
         self.hr_connected = False
         self.hr_state: str | None = None  # connecting | waiting_heartbeat | connected
+        self.shifter: dict | None = None  # Zwift Ride (left controller)
+        self.shifter_state: str | None = None  # connecting | connected | locked
+        self.gear = ftms.NEUTRAL_GEAR   # virtual gear, applied to grade commands
+        self.shift_net = 0              # shifter presses while not riding by grade: the engine turns them into +/-
+        self._held = 0                  # Zwift Ride buttons held in the last report
         self.error: str | None = None
         self._want: dict | None = None
         self._sent: str | None = None
@@ -62,7 +76,8 @@ class DeviceHub:
         self._thread: threading.Thread | None = None
         self._tclient = None
         self._hclient = None
-        self._wanted = {"trainer": False, "hr": False}
+        self._sclient = None
+        self._wanted = {"trainer": False, "hr": False, "shifter": False}
         self._tasks: dict[str, asyncio.Task] = {}
         self.backoff = backoff        # scales every reconnect/retry delay (tests use a tiny value)
         self.cp_timeout = cp_timeout  # seconds to wait for a control point indication
@@ -93,14 +108,16 @@ class DeviceHub:
         self._thread = threading.Thread(target=self._loop.run_forever, name="ble", daemon=True)
         self._thread.start()
         saved = self._load()
-        for kind in ("trainer", "hr"):
+        for kind in KINDS:
             if saved.get(kind):
                 setattr(self, kind, saved[kind])
                 self._wanted[kind] = True
                 if kind == "trainer":
                     self.mode = "wait"  # before spawning: a fast connect must not be overwritten
-                else:
+                elif kind == "hr":
                     self.hr_state = "connecting"
+                else:
+                    self.shifter_state = "connecting"
                 self._spawn(kind)
 
     def stop(self) -> None:
@@ -109,7 +126,7 @@ class DeviceHub:
                 for t in list(self._tasks.values()):
                     t.cancel()
                 self._tasks.clear()
-                for c in (self._tclient, self._hclient):
+                for c in (self._tclient, self._hclient, self._sclient):
                     try:
                         if c is not None:
                             await c.disconnect()
@@ -139,7 +156,7 @@ class DeviceHub:
         if not self.store:
             return
         self.store.parent.mkdir(parents=True, exist_ok=True)
-        data = {"trainer": self.trainer if self._wanted["trainer"] else None, "hr": self.hr if self._wanted["hr"] else None}
+        data = {k: getattr(self, k) if self._wanted[k] else None for k in KINDS}
         tmp = self.store.with_suffix(".tmp")
         tmp.write_text(json.dumps(data), encoding="utf-8")
         os.replace(tmp, self.store)
@@ -153,18 +170,26 @@ class DeviceHub:
                 "hr": self.r.hr_src if hr_on else None, "hr_name": (self.hr or {}).get("name"),
                 "hr_connected": self.hr_connected, "hr_waiting": bool(self.r.hr_src) and not hr_on,
                 "hr_state": self.hr_state if self.hr else None, "sim_w": self.sim_w,
-                "ble": self.ble_enabled, "error": self.error}
+                "shifter_name": (self.shifter or {}).get("name") if self._wanted["shifter"] else None,
+                "shifter_state": self.shifter_state if self._wanted["shifter"] else None,
+                "gear": self.gear, "ble": self.ble_enabled, "error": self.error}
 
     def scan(self, kind: str = "trainer", timeout: float = 5.0) -> list[dict]:
         svc = ftms.FTMS_SERVICE if kind == "trainer" else ftms.HR_SERVICE
         ble = self.ble_module()
+
+        def is_left_ride(adv, uuids) -> bool:
+            mfr = (getattr(adv, "manufacturer_data", None) or {}).get(ftms.ZWIFT_MANUFACTURER_ID)
+            if mfr:
+                return mfr[0] == ftms.ZWIFT_RIDE_LEFT  # the right controller reports through the left one
+            return ftms.ZWIFT_RIDE_SERVICE in uuids  # no manufacturer data on this OS: list it anyway
 
         async def go():
             found = await ble.BleakScanner.discover(timeout=timeout, return_adv=True)
             out = []
             for dev, adv in found.values():
                 uuids = [u.lower() for u in (adv.service_uuids or [])]
-                if svc in uuids:
+                if (is_left_ride(adv, uuids) if kind == "shifter" else svc in uuids):
                     out.append({"address": dev.address, "name": dev.name or adv.local_name or dev.address,
                                 "rssi": getattr(adv, "rssi", None)})
             return sorted(out, key=lambda d: -(d["rssi"] or -999))
@@ -180,8 +205,10 @@ class DeviceHub:
         self._save()
         if kind == "trainer":
             self.mode = "wait"
-        else:
+        elif kind == "hr":
             self.hr_state = "connecting"
+        else:
+            self.shifter_state = "connecting"
         self.error = None
         self._spawn(kind)
 
@@ -189,7 +216,7 @@ class DeviceHub:
         self._wanted[kind] = False
         self._save()
         task = self._tasks.pop(kind, None)
-        client = self._tclient if kind == "trainer" else self._hclient
+        client = self._client(kind)
 
         async def go():
             if task:
@@ -211,6 +238,10 @@ class DeviceHub:
             self.r.power = self.r.cadence = self.r.speed = 0
             if self.r.hr_src == "hub":
                 self.r.hr_src = None
+        elif kind == "shifter":
+            self._sclient = None
+            self.shifter_state = None
+            self._held = 0
         else:
             self._hclient = None
             self.hr_connected = False
@@ -244,6 +275,33 @@ class DeviceHub:
     def wanted_cmd(self) -> dict | None:
         return self._want
 
+    def set_gear(self, gear: int) -> None:
+        gear = max(1, min(ftms.GEARS, int(gear)))
+        if gear != self.gear:
+            self.gear = gear
+            if self._loop and self.mode == "ble":
+                self._loop.call_soon_threadsafe(lambda: asyncio.ensure_future(self._pump()))
+
+    def shift(self, steps: int) -> None:
+        """Shifter presses (+ harder, - easier). Riding by grade they move the virtual gear at once;
+        in ERG or level mode the engine turns them into its +/- (it reads shift_net every tick)."""
+        if not steps:
+            return
+        if (self._want or {"k": "sim"})["k"] == "sim":
+            gear = max(1, min(ftms.GEARS, self.gear + steps))
+            if gear != self.gear:
+                self.gear = gear
+                if self._loop and self.mode == "ble":
+                    self._loop.call_soon_threadsafe(lambda: asyncio.ensure_future(self._pump()))
+        else:
+            self.shift_net += steps
+
+    def _client(self, kind: str):
+        return {"trainer": self._tclient, "hr": self._hclient, "shifter": self._sclient}[kind]
+
+    def _set_client(self, kind: str, c) -> None:
+        setattr(self, {"trainer": "_tclient", "hr": "_hclient", "shifter": "_sclient"}[kind], c)
+
     # ---------- BLE internals (run on the BLE loop) ----------
     def _spawn(self, kind: str) -> None:
         if not self._loop:
@@ -261,7 +319,7 @@ class DeviceHub:
         tries = 0
         wake = self._drop_events.setdefault(kind, asyncio.Event())
         while self._wanted[kind]:
-            client = self._tclient if kind == "trainer" else self._hclient
+            client = self._client(kind)
             if client is not None and client.is_connected:
                 try:  # a disconnect callback wakes us at once; the timeout also catches silent drops
                     await asyncio.wait_for(wake.wait(), 1.0)
@@ -270,7 +328,7 @@ class DeviceHub:
                 wake.clear()
                 continue
             try:
-                await (self._connect_trainer() if kind == "trainer" else self._connect_hr())
+                await {"trainer": self._connect_trainer, "hr": self._connect_hr, "shifter": self._connect_shifter}[kind]()
                 tries = 0
                 self.error = None
             except asyncio.CancelledError:
@@ -278,6 +336,11 @@ class DeviceHub:
             except HRNotReady:
                 self.error = None
                 await asyncio.sleep(3 * self.backoff)  # rediscover services every few seconds
+            except ShifterLocked:
+                await self._teardown(kind)
+                self.error = SHIFTER_LOCKED
+                self.shifter_state = "locked"
+                await asyncio.sleep(10 * self.backoff)  # try again: the rider may unlock it in Zwift meanwhile
             except Exception as e:  # noqa: BLE001 - keep trying, report the reason
                 tries += 1
                 self.error = f"{kind}: {e}"[:200]
@@ -286,15 +349,14 @@ class DeviceHub:
                     self.mode = "wait"
                 if kind == "hr":
                     self.hr_state = "connecting"
+                if kind == "shifter":
+                    self.shifter_state = "connecting"
                 delay = min(10.0, 0.5 * 2 ** min(tries, 5)) * (0.75 + 0.5 * random.random())
                 await asyncio.sleep(delay * self.backoff)
 
     async def _teardown(self, kind: str) -> None:
-        c = self._tclient if kind == "trainer" else self._hclient
-        if kind == "trainer":
-            self._tclient = None
-        else:
-            self._hclient = None
+        c = self._client(kind)
+        self._set_client(kind, None)
         if c is not None:
             try:
                 await c.disconnect()
@@ -303,7 +365,7 @@ class DeviceHub:
 
     def _lost(self, kind: str):
         def cb(client):
-            current = self._tclient if kind == "trainer" else self._hclient
+            current = self._client(kind)
             if current is not None and client is not current:
                 self.stats["stale_events"] += 1
                 return  # an old client reporting late; the current link is fine
@@ -316,6 +378,10 @@ class DeviceHub:
                 self._sent = None
                 if self.mode == "ble":
                     self.mode = "wait" if self._wanted["trainer"] else "none"
+            elif kind == "shifter":
+                self._held = 0
+                if self._wanted["shifter"]:
+                    self.shifter_state = "connecting"
             else:
                 self.hr_connected = False
                 if self._wanted["hr"]:
@@ -450,6 +516,34 @@ class DeviceHub:
         self.r.hr_src = name
         self.log(f"HR connected: {name}")
 
+    async def _connect_shifter(self) -> None:
+        """Zwift Ride: subscribe, then write "RideOn"; button reports arrive as notifications."""
+        ble = self.ble_module()
+        await self._teardown("shifter")
+        c = ble.BleakClient(self.shifter["address"], disconnected_callback=self._lost("shifter"), timeout=15)
+        self._sclient = c
+        await c.connect()
+        uuids = {str(s.uuid).lower() for s in (getattr(c, "services", None) or [])}
+        if uuids and not uuids & {ftms.ZWIFT_RIDE_SERVICE, ftms.ZWIFT_SERVICE_OLD}:
+            raise ShifterLocked()
+        self._held = 0
+
+        def on_buttons(_s, data):
+            if c is not self._sclient:
+                return
+            held = ftms.parse_ride_buttons(data)
+            if held is None:
+                return
+            steps = ftms.ride_shift(held, self._held)
+            self._held = held
+            self.shift(steps)
+
+        await c.start_notify(ftms.ZWIFT_ASYNC, on_buttons)
+        await c.start_notify(ftms.ZWIFT_SYNC_TX, lambda _s, _d: None)  # the "RideOn" answer
+        await c.write_gatt_char(ftms.ZWIFT_SYNC_RX, ftms.RIDE_ON, response=False)
+        self.shifter_state = "connected"
+        self.log(f"shifters connected: {self.shifter.get('name')}")
+
     async def _recontrol(self) -> None:
         await self._cp(ftms.cp_request_control(), retries=2)
         self._sent = None
@@ -459,7 +553,7 @@ class DeviceHub:
         """Send the latest wanted target (coalesced). Only a confirmed write counts as sent."""
         if self._busy or self.mode != "ble" or not self._want:
             return
-        key = json.dumps(self._want, sort_keys=True)
+        key = self._key()
         if key == self._sent:
             if self.clock() - self._sent_at < self.reassert_s:
                 return
@@ -467,10 +561,10 @@ class DeviceHub:
         self._busy = True
         ok = False
         try:
-            want = self._want
-            ok = await self._cp(ftms.cp_command(want))
+            want, key = self._want, self._key()
+            ok = await self._cp(ftms.cp_command(want, self.gear))
             if ok:
-                self._sent = json.dumps(want, sort_keys=True)
+                self._sent = key
                 self._sent_at = self.clock()
         finally:
             self._busy = False
@@ -478,5 +572,10 @@ class DeviceHub:
             if self.mode == "ble":  # try again shortly; a newer target may replace this one
                 self._loop.call_later(1.0 * self.backoff, lambda: asyncio.ensure_future(self._pump()))
             return
-        if json.dumps(self._want, sort_keys=True) != self._sent:
+        if self._key() != self._sent:
             await self._pump()
+
+    def _key(self) -> str:
+        """What is on the trainer: the wanted command, and the gear when it is a grade."""
+        w = self._want or {}
+        return json.dumps({**w, "gear": self.gear} if w.get("k") == "sim" else w, sort_keys=True)

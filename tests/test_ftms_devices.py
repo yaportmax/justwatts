@@ -207,3 +207,156 @@ def test_sim_power_is_whatever_is_set(tmp_path):
     hub.set_sim(True, None)  # back to following the target
     assert hub.status()["sim_w"] is None
     srv.server_close()
+
+
+# ---------- Zwift Ride shifters and virtual gears (same vectors as apps/desktop/test/hub.test.mjs) ----------
+def ride_frame(held):
+    v, out = ~held & 0xFFFFFFFF, [0x23, 0x08]
+    while True:
+        b, v = v & 0x7F, v >> 7
+        out.append(b | (0x80 if v else 0))
+        if not v:
+            return bytes(out)
+
+
+def test_ride_button_reports():
+    cap = bytes.fromhex("2308feffffff0f12180a040800100" "00a04080110000a04080210000a0408031000")
+    assert ftms.parse_ride_buttons(cap) == 0x1  # makinolo.com capture: left arrow held, then the paddle group
+    assert ftms.parse_ride_buttons(bytes.fromhex("2308ffffffff0f")) == 0
+    assert ftms.parse_ride_buttons(ride_frame(0x1000) + b"\x12\x00") == 0x1000
+    assert ftms.parse_ride_buttons(bytes.fromhex("150800")) is None
+    assert ftms.parse_ride_buttons(bytes.fromhex("231a00")) is None  # no ButtonMap: never "all held"
+    assert ftms.parse_ride_buttons(bytes.fromhex("2308ffff")) is None
+    assert ftms.parse_ride_buttons(bytes.fromhex("231a020800" "08feffffff0f")) == 0x1
+
+
+def test_ride_bits_match_raw_reading_of_second_implementation():
+    raw = lambda f: struct.unpack("<I", f[1:5])[0]  # noqa: E731 - XMLA9's KICKR Core 2 script reads it this way
+    for mask, bit in [(0x0100, 17), (0x0200, 18), (0x1000, 21), (0x2000, 22), (0x0080, 16), (0x0010, 12)]:
+        assert raw(ride_frame(0)) ^ raw(ride_frame(mask)) == 1 << bit
+
+
+def test_ride_shift_edges():
+    assert [ftms.ride_shift(h, b) for h, b in [(0x1000, 0), (0x2000, 0), (0x100, 0), (0x200, 0), (0x1000, 0x1000),
+                                               (0x3000, 0x1000), (0, 0x1000), (0x1100, 0), (0x4481, 0)]] == [1, 1, -1, -1, 0, 1, 0, 0, 0]
+
+
+def test_sim_bytes_per_gear():
+    assert ftms.cp_simulation(2.5, 12) == ftms.cp_simulation(2.5) == bytes([0x11, 0, 0, 0xFA, 0x00, 40, 51])
+    k = ftms.gear_factor(13)
+    assert abs(k - 1.0904) < 1e-3
+    g = round(500 * k)
+    assert ftms.cp_simulation(5, 13) == bytes([0x11, 0, 0, g & 255, g >> 8, round(40 * k), round(51 * k ** 3)])
+    assert ftms.cp_simulation(5, 24)[5:] == bytes([round(40 * ftms.gear_factor(24)), 255])
+    assert ftms.cp_simulation(0, 1)[3:] == bytes([0, 0, 15, 3])
+    assert ftms.cp_command({"k": "erg", "w": 200}, 20) == bytes([0x05, 200, 0])
+    assert ftms.gear_factor(99) == ftms.gear_factor(24) and ftms.gear_factor(-3) == ftms.gear_factor(1)
+
+
+def ride_ad(ble, address, mfr, uuids=(ftms.ZWIFT_RIDE_SERVICE,)):
+    ble.ads.append((SimpleNamespace(address=address, name="Zwift Ride"),
+                    SimpleNamespace(service_uuids=list(uuids), local_name="Zwift Ride", rssi=-55,
+                                    manufacturer_data={ftms.ZWIFT_MANUFACTURER_ID: mfr} if mfr else {})))
+
+
+def test_shifter_scan_lists_the_left_controller_only(hub):
+    h, ble = hub
+    ride_ad(ble, "L", b"\x08\x12\x34")
+    ride_ad(ble, "R", b"\x07\x12\x35")
+    ride_ad(ble, "X", None)  # no manufacturer data on this OS: listed by the service
+    ble.advertise("AA", "Zwift Hub", [ftms.FTMS_SERVICE])
+    assert sorted(d["address"] for d in h.scan("shifter", 0.1)) == ["L", "X"]
+
+
+def shifter_client(ble):
+    return [c for c in ble.clients if c.is_connected and ftms.ZWIFT_ASYNC in c.notify][-1]
+
+
+def test_shifters_move_the_gear_on_the_trainer(hub):
+    h, ble = hub
+    h.want({"k": "sim", "g": 4})
+    h.connect("trainer", "AA", "KICKR CORE")
+    until(lambda: h.mode == "ble", "trainer")
+    t = trainer_client(ble)
+    until(lambda: t.writes[-1] == ftms.cp_simulation(4), "neutral grade")
+    h.connect("shifter", "L", "Zwift Ride")
+    until(lambda: h.status()["shifter_state"] == "connected", "shifters")
+    s = shifter_client(ble)
+    assert s.writes == [b"RideOn"] and ftms.ZWIFT_SYNC_TX in s.notify
+    press = s.notify[ftms.ZWIFT_ASYNC]
+    for held in (0, 0x1000, 0x1000, 0):  # right press, repeated report, release
+        press(None, bytearray(ride_frame(held)))
+    assert h.gear == 13
+    until(lambda: t.writes[-1] == ftms.cp_simulation(4, 13), "harder gear sent")
+    for held in (0x100, 0, 0x200, 0):
+        press(None, bytearray(ride_frame(held)))
+    until(lambda: t.writes[-1] == ftms.cp_simulation(4, 11), "easier gear sent")
+    assert h.status()["gear"] == 11
+    assert json.loads(h.store.read_text())["shifter"]["address"] == "L"
+    # ERG: the presses wait for the engine's +/-, the gear stays
+    h.want({"k": "erg", "w": 200})
+    press(None, bytearray(ride_frame(0x2000)))
+    press(None, bytearray(ride_frame(0)))
+    assert h.shift_net == 1 and h.gear == 11
+    h.disconnect("shifter")
+    assert h.status()["shifter_name"] is None and json.loads(h.store.read_text())["shifter"] is None
+
+
+def test_locked_shifter_says_how_to_unlock(tmp_path):
+    ble = FakeBle()
+    orig = ble.BleakClient
+
+    class Locked(orig):  # newer firmware: the Zwift service is hidden until the Zwift app unlocks it
+        services = [SimpleNamespace(uuid="00001800-0000-1000-8000-00805f9b34fb")]
+    ble.BleakClient = Locked
+    h = DeviceHub(tmp_path / "d.json", ble_enabled=True, ble=ble)
+    h.start()
+    try:
+        h.connect("shifter", "L", "Zwift Ride")
+        until(lambda: h.status()["shifter_state"] == "locked", "locked")
+        assert "Zwift app" in h.status()["error"]
+    finally:
+        h.stop()
+
+
+def test_engine_turns_erg_presses_into_plus_minus(tmp_path):
+    from justwatts.config import Config
+    from justwatts.server import make_server
+    srv = make_server(Config(port=0, data=str(tmp_path / "data")), quiet=True, ticker=False, devices=False)
+    hub, eng = srv.hub, srv.engine
+    try:
+        eng.control("load", {"workout": {"name": "t", "text": "10m 200W"}})
+        eng.control("start", {})
+        k0 = eng.ride.k
+        hub.want({"k": "erg", "w": 200})
+        hub.shift(1)
+        hub.shift(1)
+        eng.tick(1.0)
+        assert round(eng.ride.k - k0, 2) == 0.02  # two presses: intensity +2 %
+        res = eng.control("shift", {"d": -1})
+        assert round(eng.ride.k - k0, 2) == 0.01 and "intensity" in res["did"]
+        with pytest.raises(ValueError):
+            eng.control("shift", {"d": 3})
+    finally:
+        srv.server_close()
+
+
+def test_geared_grade_clamps_and_rides_start_neutral(tmp_path):
+    assert ftms.cp_simulation(12, 24)[3:5] == struct.pack("<h", 2000)  # 12 % in top gear sends 20 %, not 34 %
+    assert ftms.cp_simulation(-10, 24)[3:5] == struct.pack("<h", -1500)
+    from justwatts.config import Config
+    from justwatts.server import make_server
+    srv = make_server(Config(port=0, data=str(tmp_path / "data")), quiet=True, ticker=False, devices=False)
+    hub, eng = srv.hub, srv.engine
+    try:
+        eng.control("load", {"workout": None})
+        eng.control("start", {})
+        assert eng.control("shift", {"d": 1}) == {"detail": "Gear 13"} and hub.gear == 13
+        eng.control("load", {"workout": {"name": "t", "text": "5m 150W"}})
+        assert hub.gear == 12
+        hub.set_gear(30)
+        assert hub.gear == 24
+        eng.control("end", {})
+        assert hub.gear == 12
+    finally:
+        srv.server_close()

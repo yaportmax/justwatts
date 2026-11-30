@@ -31,6 +31,7 @@
     <div class="dev simrow" id="simRow" hidden><span class="pill">Power</span><button id="simDn" title="-10 W (,)">−</button><input id="simW" type="number" min="0" max="1500" step="5" inputmode="numeric" aria-label="Simulated power, watts"><span class="u">W</span><button id="simUp" title="+10 W (.)">+</button></div>
     <button class="simlink" id="btnSim" hidden title="Ride without a trainer: set the power yourself">No trainer? Simulate one</button>
     <div class="dev"><span class="pill"><i class="dot" id="hDot"></i><span id="hTxt">HR off</span></span><button id="btnHR">Connect HR</button></div>
+    <div class="dev"><span class="pill" title="Zwift Ride: left shifter easier, right shifter harder"><i class="dot" id="zDot"></i><span id="zTxt">Shifters off</span></span><button id="btnShift">Connect</button></div>
     <a class="getapp hint webonly" id="getApp" href="/download" style="margin-top:6px" hidden>Desktop app: more stable Bluetooth</a>
   </div>
   <div class="acct webonly" id="acctSlot"></div>
@@ -147,7 +148,7 @@
     </div>
   </div>
   <div id="rideOn" style="display:none">
-    <div class="hudp" id="hudPow"><div class="hpw"><b class="num" id="hP">0</b><span>W</span></div><div class="hps num"><span id="hPk"></span><span id="hC"></span><span id="hH"></span></div></div>
+    <div class="hudp" id="hudPow"><div class="hpw"><b class="num" id="hP">0</b><span>W</span></div><div class="hps num"><span id="hPk"></span><span id="hC"></span><span id="hH"></span><span id="hGear"></span></div></div>
     <div class="hudt" id="hudTop"><div class="hts num"><span><b id="hS">0</b><i id="hSu">mph</i></span><span><b id="hD">0.0</b><i id="hDu">mi</i></span><span><b id="hU">0</b><i id="hUu">ft</i></span><span><b id="hE">0:00</b></span></div><div class="htr"><b class="num" id="hG">0.0%</b><span id="hR"></span></div></div>
     <div class="hudm" id="hudMap"><canvas id="hMap"></canvas></div>
     <div class="rtop">
@@ -433,6 +434,7 @@
       <tr><td><kbd>F</kbd></td><td>Map or chart focus (courses with a map)</td></tr>
       <tr><td><kbd>Shift</kbd> <kbd>F</kbd></td><td>Full screen</td></tr>
       <tr><td><kbd>V</kbd> <kbd>T</kbd> <kbd>G</kbd> <kbd>M</kbd> <kbd>K</kbd></td><td>Open world 3D: camera, time of day, fog, sound, kit colour</td></tr>
+      <tr><td><kbd>;</kbd> <kbd>'</kbd></td><td>Gear easier, harder (like the Zwift Ride shifters)</td></tr>
       <tr><td><kbd>,</kbd> <kbd>.</kbd></td><td>Simulated trainer: power −10, +10 W</td></tr>
       <tr><td><kbd>Z</kbd></td><td>Undo</td></tr>
       <tr><td><kbd>Esc</kbd></td><td>Close</td></tr>

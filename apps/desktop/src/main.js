@@ -99,8 +99,8 @@ function createWindow() {
 function ipc() {
   ipcMain.on('app-info', e => { e.returnValue = { version: app.getVersion(), platform: process.platform }; });
   ipcMain.handle('hub-state', e => (fromApp(e) ? ble.state : null));
-  ipcMain.handle('hub-choose', (e, kind) => (fromApp(e) ? ble.choose(kind === 'hr' ? 'hr' : 'trainer') : { ok: false, error: 'denied' }));
-  ipcMain.on('hub-cmd', (e, c) => { if (fromApp(e) && c && ['want', 'disconnect'].includes(c.op)) ble.command({ op: c.op, arg: c.arg }); });
+  ipcMain.handle('hub-choose', (e, kind) => (fromApp(e) ? ble.choose(['hr', 'shifter'].includes(kind) ? kind : 'trainer') : { ok: false, error: 'denied' }));
+  ipcMain.on('hub-cmd', (e, c) => { if (fromApp(e) && c && ['want', 'disconnect', 'shift', 'gear'].includes(c.op)) ble.command({ op: c.op, arg: c.arg }); });
   ipcMain.on('chooser-pick', (e, id) => { if (fromApp(e)) ble.pick(typeof id === 'string' ? id : ''); });
   ipcMain.on('riding', (e, on) => { if (fromApp(e)) setRiding(!!on); });
   ipcMain.handle('update-restart', e => (fromApp(e) && !riding ? updater.restart() : false));

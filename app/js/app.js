@@ -427,8 +427,8 @@ function setStatus() {
   $('#btnHR').textContent = d.hr_name ? 'Disconnect' : d.reconnect?.hr ? 'Reconnect' : 'Connect';
   const zs = d.shifter_name ? d.shifter_state || 'connecting' : null, gear = d.gear ?? 12;  // Zwift Ride shifters
   $('#zDot').className = 'dot ' + ({ connected: 'on', connecting: 'wait', locked: 'wait' }[zs] || '');
-  $('#zTxt').textContent = zs === 'connected' ? `Shifters · gear ${gear}` : zs === 'locked' ? 'Shifters locked: unlock in Zwift' : zs ? 'Shifters connecting…' : gear !== 12 ? `Gear ${gear} · shifters off` : 'Shifters off';
-  $('#zTxt').title = zs === 'locked' ? d.error || '' : '';
+  $('#zTxt').textContent = zs === 'connected' ? `Gear ${gear}` : zs === 'locked' ? 'Ride locked' : zs ? 'Shifters…' : gear !== 12 ? `Gear ${gear}` : 'Shifters off';
+  $('#zTxt').title = zs === 'locked' ? d.error || '' : zs === 'connected' ? `${d.shifter_name}: left shifter easier, right harder` : '';
   $('#btnShift').textContent = zs ? 'Disconnect' : d.reconnect?.shifter ? 'Reconnect' : 'Connect';
   $('#hGear').textContent = zs === 'connected' || gear !== 12 ? `gear ${gear}` : '';
 }

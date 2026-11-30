@@ -1,7 +1,7 @@
 {
   "name": "justwatts-desktop",
   "productName": "Just Watts",
-  "version": "0.1.1",
+  "version": "0.1.2",
   "private": true,
   "description": "Just Watts desktop app: the website's build with Bluetooth outside the page.",
   "homepage": "https://justwatts.com",

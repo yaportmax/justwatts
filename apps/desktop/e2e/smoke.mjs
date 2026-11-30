@@ -53,6 +53,10 @@ try {
   assert.equal(await page.evaluate(() => !!document.querySelector('#getApp')), false);  // no "Desktop app" link inside the app
   await shot(page, 'desktop-workouts');
 
+  // a fresh profile gets the first-run welcome once; close it the way a rider would (its close button)
+  const wel = await page.waitForSelector('#welModal.on', { timeout: 5000 }).catch(() => null);
+  if (wel) { await page.click('#welClose'); await page.waitForFunction(() => !document.querySelector('#welModal.on')); step('welcome closed'); }
+
   // views
   for (const v of ['history', 'settings', 'ride', 'workouts']) {
     await page.click(`nav button[data-v="${v}"]`);

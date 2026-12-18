@@ -65,6 +65,9 @@ class Ride:
         self.prof: list | None = None
         self.sg: float | None = None
         self.st = -1e9
+        # which device each reading was recorded from: {"cadence": ["power2max (ANT+)"], ...} in order of use
+        self.sensors: dict[str, list[str]] = {}
+        self.sensors_now: dict[str, str | None] = {}
 
     def set_course(self, c: dict | None) -> None:
         self.course = c
@@ -109,7 +112,7 @@ class Ride:
         return {"id": self.id, "name": self.name, "text": self.text, "steps": self.plain_steps(), "test": self.test, "ftp": self.ftp,
                 "events": self.events, "overtime": self.overtime, "start": self.start_ts, "samples": self.samples, "el": self.el, "k": self.k, "jr": self.jr,
                 "ov": {str(k): v for k, v in self.ov.items()}, "source": "server",
-                "course": self.course, "cs": self.cs}
+                "course": self.course, "cs": self.cs, "sensors": self.sensors}
 
 
 class RideEngine:
@@ -136,6 +139,10 @@ class RideEngine:
         self._jf = None
         self.sim_t = 0
         self.rng = random.Random()
+        # ERG guard: lets go when cadence sags (no clamp "doom loop"), eases back in, and sends targets early
+        # by the trainer's settle time so an effort is felt when the chart says it starts
+        self._erg: dict = self._erg_fresh()
+        self._leads: dict = self._read_leads()
 
     @property
     def notice(self) -> str | None:
@@ -248,6 +255,7 @@ class RideEngine:
             r.jr = {**r.jr, **(cur.get("jr") or {})}
             r.start_ts = cur.get("start")
             r.events = cur.get("events") or []
+            r.sensors = cur.get("sensors") or {}
             r.overtime = bool(cur.get("overtime"))
             r.ov = {int(k): v for k, v in (cur.get("ov") or {}).items()}
             if cur.get("course"):
@@ -272,13 +280,14 @@ class RideEngine:
         return dest
 
     # ---------- targets ----------
-    def cur_target(self) -> int | None:
+    def cur_target(self, el: float | None = None) -> int | None:
+        """The plan's watts now (or at ride time el)."""
         r = self.ride
         if not r:
             return None
         if not r.steps:
             return r.jr["w"] if r.jr["m"] == "w" else None
-        at = step_at(r.steps, r.el)
+        at = step_at(r.steps, r.el if el is None else el)
         if not at:
             if r.overtime and self.settings().get("afterWorkout", "grade0") == "hold":
                 last = r.steps[-1]
@@ -299,15 +308,145 @@ class RideEngine:
             return wm
         return "k" if self.cur_target() is not None else "g"
 
+    # ---------- ERG guard ----------
+    ERG_LIGHT = 3.0  # resistance level (of 25) while ERG has let go or the ride is paused
+    RAMP_S = 3.0  # easing back in to the target (skipped when the rider is already there)
+    RELEASE_S, RESUME_S = 2.0, 1.0  # how long cadence stays under / over the thresholds first
+    LEAD_DEFAULT, LEAD_MAX = 3.0, 6.0
+
+    @staticmethod
+    def _erg_fresh() -> dict:
+        return {"low": 0.0, "high": 0.0, "released": False, "ramp": None, "cad_seen": None, "last_w": None,
+                "settle": None, "near": 0, "armed": False}
+
+    def _erg_cfg(self) -> tuple[bool, int, int]:
+        s = self.settings() or {}
+        try:
+            lo, hi = int(s.get("ergReleaseRpm") or 55), int(s.get("ergResumeRpm") or 70)
+        except (TypeError, ValueError):
+            lo, hi = 55, 70
+        return s.get("ergRelease", True) is not False, lo, max(hi, lo + 5)
+
+    def _leads_file(self) -> Path:
+        return self.data / "erg_lead.json"
+
+    def _read_leads(self) -> dict:
+        try:
+            v = json.loads(self._leads_file().read_text())
+            return {str(k): float(x) for k, x in v.items()} if isinstance(v, dict) else {}
+        except (OSError, ValueError, TypeError):
+            return {}
+
+    def _trainer_key(self) -> str:
+        t = getattr(self.hub, "trainer", None)
+        return str((t or {}).get("address") or "trainer") if isinstance(t, dict) else "trainer"
+
+    def erg_lead(self) -> float:
+        """Seconds an ERG target goes out ahead of the plan: the setting (0..LEAD_MAX), or on auto this trainer's
+        measured settle time (LEAD_DEFAULT until measured). None on the simulated trainer."""
+        if getattr(self.hub, "mode", None) != "ble":
+            return 0.0
+        v = (self.settings() or {}).get("ergLead", "auto")
+        if v != "auto":
+            try:
+                return max(0.0, min(self.LEAD_MAX, float(v)))
+            except (TypeError, ValueError):
+                pass
+        return max(1.0, min(self.LEAD_MAX, self._leads.get(self._trainer_key(), self.LEAD_DEFAULT)))
+
+    def _erg_watts(self) -> int | None:
+        """What ERG asks of the trainer now: the plan's watts a lead ahead (a free step or the end ahead keeps
+        today's), eased in after a release or a pause."""
+        r = self.ride
+        m = self.control_mode()
+        if m == "w":
+            w = r.jr["w"]
+        else:
+            w = self.cur_target()
+            lead = self.erg_lead() if r.started and not r.paused else 0.0
+            if lead and w is not None and r.el + lead < r.total:
+                ahead = self.cur_target(r.el + lead)
+                w = ahead if ahead is not None else w
+        ramp = self._erg["ramp"]
+        if ramp and w is not None and ramp[1] >= w:
+            self._erg["ramp"] = ramp = None  # already at or above the target: take it straight away
+        if ramp and w is not None:
+            f = (self.clock() - ramp[0]) / self.RAMP_S
+            if f >= 1:
+                self._erg["ramp"] = None
+            else:
+                w = round(ramp[1] + (w - ramp[1]) * max(0.0, f))
+        return w
+
+    def _erg_guard(self, dt: float) -> None:
+        """Called each tick of a started ride on a real trainer: release, re-engage, and settle-time measuring."""
+        r, d, g, now = self.ride, self.hub.r, self._erg, self.clock()
+        on, lo, hi = self._erg_cfg()
+        erg = self.control_mode() in ("k", "w")
+        if d.cadence > 0:
+            g["cad_seen"] = now
+        has_cad = g["cad_seen"] is not None and now - g["cad_seen"] < 30  # no cadence source: never release
+        if g["released"] and (not on or not erg):
+            g["released"] = False
+            self.notice = None
+        if d.cadence >= hi:
+            g["armed"] = True  # starting up from a stop is slow pedalling too: count it only once up to speed
+        if not (on and erg and has_cad) or r.paused:
+            g["low"] = g["high"] = 0.0
+        elif not g["released"]:
+            # 0 rpm with power going in is a cadence sensor dropping out, not grinding (stopping pauses the ride)
+            g["low"] = g["low"] + dt if g["armed"] and 0 < d.cadence < lo else 0.0
+            if g["low"] >= self.RELEASE_S:
+                g.update(released=True, low=0.0, ramp=None, settle=None)
+                self.log_event(f"ERG RELEASED at T+{E.fmt_t(r.el)}: cadence {round(d.cadence)} rpm under {lo}")
+                self.notice = f"ERG let go: cadence under {lo} rpm. Spin up past {hi} rpm to take the target back."
+        else:
+            g["high"] = g["high"] + dt if d.cadence >= hi else 0.0
+            if g["high"] >= self.RESUME_S:
+                g.update(released=False, high=0.0, ramp=(now, _mean(self.p_hist) or 0.0))
+                self.log_event(f"ERG BACK at T+{E.fmt_t(r.el)}")
+                self.notice = None
+        # settle time: from a new target going out to the power holding near it for two ticks
+        st = g["settle"]
+        if st and not g["ramp"] and not g["released"]:
+            t0, w = st
+            if abs(d.power - w) <= max(6.0, 0.04 * w):
+                g["near"] += 1
+                if g["near"] == 1:
+                    g["first_near"] = now
+                if g["near"] >= 2:
+                    took = g["first_near"] - t0
+                    if 0.5 <= took <= 12:
+                        k = self._trainer_key()
+                        old = self._leads.get(k)
+                        self._leads[k] = round(took if old is None else 0.7 * old + 0.3 * took, 2)
+                        try:
+                            from .server import atomic_write
+                            atomic_write(self._leads_file(), json.dumps(self._leads).encode())
+                        except OSError:
+                            pass
+                    g["settle"], g["near"] = None, 0
+            else:
+                g["near"] = 0
+                if now - t0 > 15:
+                    g["settle"] = None
+
     def apply_target(self) -> None:
         r = self.ride
         if not r:
             return
         m = self.control_mode()
-        if m == "k":
-            self.hub.want({"k": "erg", "w": self.cur_target()})
-        elif m == "w":
-            self.hub.want({"k": "erg", "w": r.jr["w"]})
+        if m in ("k", "w"):
+            g = self._erg
+            real = getattr(self.hub, "mode", None) == "ble"
+            if real and r.started and (r.paused or g["released"]):
+                self.hub.want({"k": "res", "r": self.ERG_LIGHT})  # a light load, easy to get going again
+                return
+            w = self._erg_watts()
+            if w is not None and g["last_w"] is not None and abs(w - g["last_w"]) >= 15 and not g["ramp"]:
+                g["settle"], g["near"] = (self.clock(), w), 0
+            g["last_w"] = w
+            self.hub.want({"k": "erg", "w": w})
         elif m == "r":
             self.hub.want({"k": "res", "r": r.jr["r"]})
         else:
@@ -370,6 +509,7 @@ class RideEngine:
         r.set_course(c)
         self.ride = r
         self.notice = None
+        self._erg = self._erg_fresh()
         self.apply_target()
         return {"loaded": r.name}
 
@@ -811,6 +951,8 @@ class RideEngine:
                 dt = min(5.0, now - self._last_tick)
             self._last_tick = now
             h, d = self.hub, self.hub.r
+            if hasattr(h, "refresh"):
+                h.refresh()  # a power meter or strap that went quiet hands its reading over
             if h.mode == "sim":
                 self._sim_step()
             elif now - d.last > 3:
@@ -847,7 +989,11 @@ class RideEngine:
                         self.save()
                 if r.paused != r.pp:
                     r.pp = r.paused
+                    if not r.paused and h.mode == "ble":
+                        self._erg.update(ramp=(now, 0.0), armed=False)  # ease back in from a pause
                     self.log_event(("PAUSED (stopped pedaling)" if r.auto else "PAUSED") if r.paused else "RESUMED")
+                if h.mode == "ble":
+                    self._erg_guard(dt)
                 self.apply_target()
             self._bump()
 
@@ -903,6 +1049,21 @@ class RideEngine:
             self.log_event(f"COURSE DONE at T+{E.fmt_t(r.el)}, riding on until End")
             self.notice = "Course done. Keep riding or press End ride."
 
+    def _note_sensors(self) -> None:
+        """Remember (and log once) which device each recorded reading comes from."""
+        r, used = self.ride, getattr(self.hub, "used", None)
+        if not used or not hasattr(self.hub, "source_name") or self.hub.mode == "sim":
+            return  # the simulated trainer is not a sensor (and the web engine logs no such lines)
+        now = {f: self.hub.source_name(sid) if sid else None for f, sid in used.items()}
+        changed = [f for f in now if now[f] != r.sensors_now.get(f)]
+        r.sensors_now = now
+        for f in changed:
+            if now[f] and now[f] not in r.sensors.setdefault(f, []):
+                r.sensors[f].append(now[f])
+        moved = [f"{f} {now[f] or 'none'}" for f in changed if now[f] or r.sensors.get(f)]
+        if moved:
+            self.log_event("SENSORS " + ", ".join(moved))
+
     def _hr_now(self) -> int:
         d = self.hub.r
         return d.hr if d.hr and self.clock() - d.hr_last < 5 else 0
@@ -923,6 +1084,7 @@ class RideEngine:
         return ts
 
     def _record(self):
+        self._note_sensors()
         r, d = self.ride, self.hub.r
         x = [self._timestamp(r), round(r.el, 1), round(d.power), round(d.cadence), self._hr_now(),
              round(d.speed, 2), self.cur_target() or 0]
@@ -981,6 +1143,7 @@ class RideEngine:
                 "mode": "workout" if r.steps else {"w": "erg", "r": "resistance"}.get(r.jr["m"], "grade"),
                 "started": r.started, "paused": r.paused, "auto_paused": r.auto, "elapsed_s": round(r.el), "el": r.el,
                 "ftp": r.ftp, "intensity": r.k, "test": r.test, "target_w": self.cur_target(),
+                "erg_released": self._erg["released"], "erg_lead_s": round(self.erg_lead(), 1),
                 "grade": None if r.steps else r.jr["g"], "level": None if r.steps else r.jr.get("r"),
                 "overtime": r.overtime, "after_workout": self.settings().get("afterWorkout", "grade0"),
                 "jr": r.jr, "samples": len(r.samples), "control": self.control_mode(),

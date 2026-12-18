@@ -144,6 +144,8 @@ class FakeStrava:
                 return 200, {"access_token": "AT1", "refresh_token": "RT1", "expires_at": time.time() + 3600,
                              "athlete": {"id": 9, "firstname": "Test", "lastname": "Rider"}}
             return 200, {"access_token": "AT2", "refresh_token": "RT2", "expires_at": time.time() + 3600}
+        if "/athlete/activities" in url:  # nothing there yet: no matching activity to update
+            return 200, []
         if url.endswith("/uploads"):
             return 201, {"id": 555, "status": "Your activity is still being processed."}
         if "/uploads/555" in url:
@@ -227,7 +229,8 @@ def test_strava_oauth_upload_and_auto(ssrv):
     body = up[2].decode("latin-1")
     assert up[3]["Authorization"] == "Bearer AT1"
     for field in ('name="data_type"\r\n\r\nfit', f'name="external_id"\r\n\r\n{rid}', 'name="name"\r\n\r\nStrava ride',
-                  "Recorded with Just Watts", "NP ", "TSS "):
+                  "Recorded with Just Watts", "NP ", "TSS ",
+                  'name="sport_type"\r\n\r\nRide\r\n', 'name="trainer"\r\n\r\n1'):
         assert field in body
     assert body.count(".FIT") == 1
     row = t.req("GET", "/api/rides")[1]["rides"][0]
@@ -250,8 +253,11 @@ def test_strava_token_refresh_and_description(ssrv):
                   {"target_w": 250, "avg_w": 251, "free": False}]}
     text = summary_text(d, "https://x.example/share/r-1.png", "Strong finish.")
     assert text.splitlines() == ["Strong finish.", "", "NP 230 W | avg 210 W | IF 1.15 | TSS 80 | 600 kJ | HR 150 avg, 175 max",
-                                 "Intervals (2): 248, 251 W", "https://x.example/share/r-1.png", "Recorded with Just Watts"]
-    assert summary_text(d).endswith("Recorded with Just Watts") and "http" not in summary_text(d)
+                                 "Intervals (2): 248, 251 W", "https://x.example/share/r-1.png",
+                                 "Recorded with Just Watts · https://justwatts.com"]
+    assert summary_text(d).endswith("Recorded with Just Watts · https://justwatts.com")
+    assert summary_text(d, stats=False) == "Recorded with Just Watts · https://justwatts.com"
+    assert "Just Watts" not in summary_text(d, credit=False) and "http" not in summary_text(d, credit=False)
 
 
 def test_strava_upload_refused_without_connection(ssrv):

@@ -123,7 +123,16 @@ const conn = createConnect({ $, F, WEB, toast,
   fitOf: async id => {  // web: the FIT the page posts to the integration functions
     const r = await (await F('/api/rides/' + id)).json(), data = await B.exportFile(id, 'fit'); if (!data || !r?.samples) return null;
     const t0 = r.start || r.samples[0][0], d = new Date(t0), p = n => String(n).padStart(2, '0');
-    return { bytes: new Uint8Array(data), name: r.name, start: t0, duration: r.samples.length,
+    // the activity's name, kind and description, as the local server makes them (Settings, Publishing)
+    const [{ rideName, rideKind }, { summaryText }] = await Promise.all([import('./publish.js'), import('./web/history.js')]);
+    let description = '';
+    try {
+      const det = await (await F(`/api/rides/${id}/detail`)).json();
+      description = summaryText(det, null, det?.meta?.description || det?.description, settings.creditLine !== false, settings.publishStats !== false);
+    } catch { description = ''; }
+    let image = null;  // the share card, attached to the Garmin activity
+    try { const blob = await shareCard(r); image = blob ? new Uint8Array(await blob.arrayBuffer()) : null; } catch { image = null; }
+    return { bytes: new Uint8Array(data), name: rideName(r, settings.publishName), kind: rideKind(r), description, image, start: t0, duration: r.samples.length,
       local: `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())}T${p(d.getHours())}:${p(d.getMinutes())}:${p(d.getSeconds())}` };
   },
   downloadFit: id => fileLink('fit', id),
@@ -1002,6 +1011,9 @@ async function renderSettings() {
   renderHrZones();
   $('#virtDist').value = settings.hideVirtualDistance ? '1' : '0';
   $('#afterWk').value = settings.afterWorkout || 'grade0';
+  $('#pubName').value = settings.publishName || '{workout}';
+  $('#pubStats').value = settings.publishStats === false ? '0' : '1';
+  $('#pubCredit').value = settings.creditLine === false ? '0' : '1';
   $('#gImport').style.display = garminOn ? '' : 'none';
   conn.renderSettings();
   if (WEB) return;
@@ -1045,6 +1057,10 @@ $$('[data-hz]').forEach(x => x.onchange = () => {
 });
 $('#virtDist').onchange = e => { settings.hideVirtualDistance = e.target.value === '1'; saveSettings(['hideVirtualDistance']); };
 $('#afterWk').onchange = e => { settings.afterWorkout = e.target.value; saveSettings(['afterWorkout']); };
+// Publishing: the name pattern and what the activity description holds (server and web uploads read these)
+$('#pubName').onchange = e => { settings.publishName = e.target.value.trim().slice(0, 120) || '{workout}'; saveSettings(['publishName']); renderSettings(); };
+$('#pubStats').onchange = e => { settings.publishStats = e.target.value === '1'; saveSettings(['publishStats']); };
+$('#pubCredit').onchange = e => { settings.creditLine = e.target.value === '1'; saveSettings(['creditLine']); };
 const cadSave = () => { const lo = +$('#cadLo').value, hi = +$('#cadHi').value; if (lo >= 40 && hi > lo && hi <= 130) { settings.cadRange = [lo, hi]; saveSettings(['cadRange']); } else toast('Cadence range: low < high'); };
 $('#cadLo').onchange = cadSave; $('#cadHi').onchange = cadSave;
 $('#cadOn').onchange = e => { settings.cadOn = e.target.value === '1'; saveSettings(['cadOn']); renderSettings(); renderLive(); };
@@ -1073,8 +1089,8 @@ $('#gImport').onclick = async () => {
 { const u = new URLSearchParams(globalThis.location?.search || ''); if (u.get('strava') === 'connected') { toast('Strava connected'); track('integration_connect', { service: 'strava', ok: 1 }); } if (u.get('strava_error')) toast('Strava: ' + u.get('strava_error')); }
 
 /* ---------- share card (rendered here; Strava's API cannot take photos) ---------- */
-async function shareCard() {
-  const r = openRide; if (!r) return null;
+async function shareCard(r = openRide) {
+  if (!r) return null;
   const d = await (await F(`/api/rides/${r.id}/detail`)).json(), m = d.summary;
   const W = 1080, H = 1080, cv = document.createElement('canvas'); cv.width = W; cv.height = H;
   const c = cv.getContext('2d');
@@ -1130,7 +1146,8 @@ if (WEB) {
 
 /* ---------- web build only: optional account (sync) and the community library ---------- */
 if (WEB) {
-  const SYNC_SETTINGS = ['ftp', 'ftpSrc', 'weight', 'units', 'beeps', 'cadRange', 'cadOn', 'afterWorkout', 'hideVirtualDistance', 'hrZones', 'hrMax', 'hrZonesSrc'];
+  const SYNC_SETTINGS = ['ftp', 'ftpSrc', 'weight', 'units', 'beeps', 'cadRange', 'cadOn', 'afterWorkout', 'hideVirtualDistance', 'hrZones', 'hrMax', 'hrZonesSrc',
+    'publishName', 'publishStats', 'creditLine'];
   const idTime = id => Math.max(1, parseInt(String(id).slice(2), 36) || 1);   // c-/k- ids carry their creation time
   let applying = false;  // sync writing local data: not a local change to push back
   const quiet = f => { applying = true; try { return f(); } finally { applying = false; } };

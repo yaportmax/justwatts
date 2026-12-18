@@ -174,14 +174,52 @@ class StravaLink:
         return tok["access_token"]
 
     # ---------- upload ----------
+    def find_activity(self, start_ms: int | None, duration_s: float | None = None) -> int | None:
+        """The athlete's activity that matches a ride (start within 2 min, similar duration), else None.
+        Garmin Connect forwards rides here within seconds, so this runs before any upload."""
+        from .publish import MATCH_S, best_match, parse_time_ms
+        if not start_ms:
+            return None
+        tok = self.access_token()
+        q = urllib.parse.urlencode({"after": int(start_ms / 1000) - MATCH_S - 1, "before": int(start_ms / 1000) + MATCH_S + 1,
+                                    "per_page": 10})
+        code, body = self.http("GET", f"{API}/athlete/activities?{q}", None, {"Authorization": f"Bearer {tok}"})
+        if code != 200:
+            raise StravaError(f"activity list failed ({code}): {(body or {}).get('message', '') if isinstance(body, dict) else ''}")
+        acts = body if isinstance(body, list) else []
+        return best_match(start_ms, duration_s, ((a.get("id"), parse_time_ms(a.get("start_date")), a.get("elapsed_time"))
+                                                 for a in acts if isinstance(a, dict)))
+
+    def update_activity(self, activity_id: int, name: str | None, sport_type: str | None, trainer: bool | None,
+                        description: str | None = None) -> dict[str, Any]:
+        """PUT /activities/{id}: name, sport type, trainer flag; the description only where it is empty or one Just
+        Watts wrote, so a rider's own words are never replaced."""
+        tok = self.access_token()
+        auth = {"Authorization": f"Bearer {tok}"}
+        fields: dict[str, Any] = {k: v for k, v in (("name", name), ("sport_type", sport_type), ("trainer", trainer))
+                                  if v is not None and v != ""}
+        if description:
+            code, cur = self.http("GET", f"{API}/activities/{int(activity_id)}", None, auth)
+            if code == 200 and isinstance(cur, dict) and (not str(cur.get("description") or "").strip()
+                                                          or ours(cur.get("description"))):
+                fields["description"] = description
+        if not fields:
+            return {"ok": True, "activity_id": activity_id}
+        code, body = self.http("PUT", f"{API}/activities/{int(activity_id)}", json.dumps(fields).encode(),
+                               {**auth, "Content-Type": "application/json"})
+        if code != 200:
+            raise StravaError(f"activity update refused ({code}): {(body or {}).get('message', '') if isinstance(body, dict) else ''}")
+        return {"ok": True, "activity_id": activity_id, "updated": sorted(fields)}
+
     def upload(self, fit: bytes, name: str, description: str, external_id: str,
-               poll_s: float = 2, max_polls: int = 30) -> dict[str, Any]:
-        """POST /uploads (data_type fit), then poll until Strava reports an activity id."""
+               poll_s: float = 2, max_polls: int = 30, sport_type: str = "Ride") -> dict[str, Any]:
+        """POST /uploads (data_type fit), then poll until Strava reports an activity id. Always a trainer ride;
+        sport_type Ride for workouts, VirtualRide for courses and open world."""
         tok = self.access_token()
         boundary = uuid.uuid4().hex
         parts = []
         for k, v in (("data_type", "fit"), ("name", name), ("description", description), ("external_id", external_id),
-                     ("trainer", "1"), ("sport_type", "VirtualRide")):
+                     ("trainer", "1"), ("sport_type", sport_type)):
             parts.append(f'--{boundary}\r\nContent-Disposition: form-data; name="{k}"\r\n\r\n{v}\r\n'.encode())
         parts.append(f'--{boundary}\r\nContent-Disposition: form-data; name="file"; filename="{external_id}.fit"\r\n'
                      "Content-Type: application/octet-stream\r\n\r\n".encode() + fit + b"\r\n")
@@ -207,12 +245,26 @@ class StravaLink:
         return {"ok": False, "upload_id": body["id"], "error": "Strava is still processing; check later"}
 
 
-def summary_text(detail: dict, link: str | None = None, note: str | None = None) -> str:
-    """Strava description: the rider's optional note, numbers, the intervals, the card link, the app line."""
+CREDIT = "Recorded with Just Watts · https://justwatts.com"
+
+
+def ours(description: str | None) -> bool:
+    """A description Just Watts wrote (it ends with the app line), so a later publish may replace it."""
+    return str(description or "").rstrip().endswith(("Recorded with Just Watts", CREDIT))
+
+
+def summary_text(detail: dict, link: str | None = None, note: str | None = None, credit: bool = True,
+                 stats: bool = True) -> str:
+    """Activity description: the rider's optional note, the numbers and intervals (setting publishStats), the card
+    link, and the app line with its address (setting creditLine)."""
     s = detail["summary"]
     lines = []
     if note:
         lines += [note.strip(), ""]
+    if not stats:
+        lines += [link] if link else []
+        lines += [CREDIT] if credit else []
+        return "\n".join(lines).strip()
     hr = f" | HR {s['avg_hr']} avg, {s['max_hr']} max" if s.get("avg_hr") else ""
     lines.append(f"NP {s['np']} W | avg {s['avg_w']} W | IF {s['if']:.2f} | TSS {s['tss']} | {s['kJ']} kJ{hr}")
     work = [lp for lp in detail.get("laps", []) if lp.get("target_w") and not lp.get("free")
@@ -222,5 +274,6 @@ def summary_text(detail: dict, link: str | None = None, note: str | None = None)
         lines.append(f"Intervals ({len(work)}): {reps} W")
     if link:
         lines.append(link)
-    lines.append("Recorded with Just Watts")
+    if credit:
+        lines.append(CREDIT)
     return "\n".join(lines)

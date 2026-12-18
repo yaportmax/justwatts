@@ -28,6 +28,7 @@ SYNC_QUESTION = {"id": "garmin_syncs", "text": "Does your Garmin account already
                              {"id": "other", "label": "other"}]}
 DUP_WARNING = "Garmin already syncs to {name}. Uploading to both makes duplicates."
 FIT_LABEL = "upload the .fit file manually"
+UPDATES_FORWARDED = ("strava", "intervals")  # find Garmin's copy and update it (TrainingPeaks cannot: no API)
 
 
 class Integrations:
@@ -93,6 +94,13 @@ class Integrations:
         """Services the rider's Garmin account sends rides on to, as the rider answered. None = not asked yet."""
         v = self._state().get("garmin", {}).get("syncs_to")
         return [x for x in v if x in SYNC_OPTIONS] if isinstance(v, list) else None
+
+    def forwarded(self) -> list[str]:
+        """Services that get this server's rides through Garmin Connect: Garmin is connected and uploads
+        automatically, and the rider said Garmin sends rides on to them. Those wait for Garmin's copy."""
+        if not (self.connected("garmin") and self.auto("garmin")):
+            return []
+        return [s for s in self.syncs_to() or [] if s in self.conns]
 
     def set_syncs_to(self, services) -> list[str]:
         if not isinstance(services, list):
@@ -172,6 +180,8 @@ class Integrations:
             return []
         try:
             svcs = [s for s, c in self.conns.items() if c.uploads and self.connected(s) and self.auto(s)]
+            # a service Garmin forwards to only ever updates Garmin's copy (name, type), never uploads: queue it too
+            svcs += [s for s in self.forwarded() if s in UPDATES_FORWARDED and s not in svcs and self.connected(s)]
             if svcs:
                 self.runner.enqueue(rid, svcs)
             return svcs

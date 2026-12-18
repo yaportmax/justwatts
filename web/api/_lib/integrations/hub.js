@@ -145,12 +145,16 @@ function hub({ fetch, store, now = () => Date.now() / 1000, sleep, log = () => {
       if (!RIDE_RE.test(rid)) throw new IntegrationError(BLOCKED, 'bad ride id');
       if (IMPORTED_RE.test(rid)) throw new IntegrationError(BLOCKED, 'imported rides are not uploaded');
       await store.putFile(`fit:${rid}`, fit);
-      await store.setState(`meta:${rid}`, { ...meta, ride_id: rid });
       const s = await state(), garminOn = await connected('garmin'), svcs = [];
       for (const id of ids) {
         if (conns[id].uploads === false || !(await connected(id))) continue;
         if (services ? services.includes(id) : await auto(id, s, garminOn)) svcs.push(id);
       }
+      // services Garmin passes rides on to wait for its copy (and update it) instead of uploading a second one; they
+      // never upload, so they go along even with their own auto upload off
+      const forwarded = svcs.includes('garmin') ? (syncsTo(s) || []).filter(x => x !== 'garmin' && conns[x]) : [];
+      if (!services) for (const id of forwarded) if (['strava', 'intervals'].includes(id) && !svcs.includes(id) && await connected(id)) svcs.push(id);
+      await store.setState(`meta:${rid}`, { ...meta, ride_id: rid, forwarded });
       await queueAndRun(rid, svcs, !!services);
       return api.targets(rid);
     },

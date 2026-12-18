@@ -6,7 +6,7 @@ const crypto = require('node:crypto');
 const { userStore } = require('./store');
 const { hub } = require('./hub');
 
-const MAX_JSON = 16 * 1024, MAX_FIT = 4 * 1024 * 1024;  // Vercel caps request bodies at 4.5 MB
+const MAX_JSON = 16 * 1024, MAX_FIT = 4 * 1024 * 1024, MAX_IMAGE = 2 * 1024 * 1024;  // Vercel caps request bodies at 4.5 MB
 const DAY_RE = /^\d{4}-\d{2}-\d{2}$/;
 // op=cron (Vercel Cron, every 15 min, Authorization: Bearer $CRON_SECRET): retries due uploads for users with jobs
 // waiting, at most CRON_MAX uploads and CRON_MS per run; the hub's own rules (3 tries, a day at most) end each job.
@@ -88,7 +88,7 @@ function makeHandler({ fetch = globalThis.fetch, store, key, userId, now, sleep,
     const svc = q.get('service') || '', rid = q.get('ride') || '';
     let body = {};
     try {
-      if (write && op !== 'upload') body = JSON.parse((await readBody(req, MAX_JSON)).toString('utf8') || '{}');
+      if (write && op !== 'upload' && op !== 'image') body = JSON.parse((await readBody(req, MAX_JSON)).toString('utf8') || '{}');
       if (!body || typeof body !== 'object' || Array.isArray(body)) return send(res, 400, { error: 'body must be an object' });
     } catch { return send(res, 400, { error: 'bad body' }); }
     try {
@@ -127,13 +127,23 @@ function makeHandler({ fetch = globalThis.fetch, store, key, userId, now, sleep,
       if (write && op === 'disconnect') { await h.disconnect(svc); return send(res, 200, { integrations: await h.list() }); }
       if (write && op === 'auto') { await h.setAuto(svc, !!body.on); return send(res, 200, { integrations: await h.list() }); }
       if (write && op === 'syncs') { await h.setSyncs(body.syncs_to); return send(res, 200, { integrations: await h.list() }); }
+      // the ride's picture (the page's share card, PNG), kept beside its FIT; Garmin gets it after the upload
+      if (write && op === 'image') {
+        if (!/^[\w-]{1,80}$/.test(rid)) return send(res, 400, { error: 'bad ride id' });
+        let png;
+        try { png = await readBody(req, MAX_IMAGE); } catch { return send(res, 413, { error: 'too large' }); }
+        if (png.length < 8 || png.toString('latin1', 1, 4) !== 'PNG') return send(res, 400, { error: 'PNG expected' });
+        await us.putFile(`img:${rid}`, png);
+        return send(res, 200, { ok: true });
+      }
       if (write && op === 'upload') {
         let fit;
         try { fit = await readBody(req, MAX_FIT); } catch { return send(res, 413, { error: 'too large' }); }
         if (fit.length < 14 || fit.toString('latin1', 8, 12) !== '.FIT') return send(res, 400, { error: 'FIT file expected' });
         const num = k => (q.get(k) && Number.isFinite(Number(q.get(k))) ? Number(q.get(k)) : null);
         const meta = { name: (q.get('name') || 'Just Watts ride').slice(0, 120), description: (q.get('description') || '').slice(0, 2000),
-          start_ms: num('start'), duration_s: num('duration'), local_start: (q.get('local') || '').slice(0, 19) || null, filename: `${rid}.fit` };
+          start_ms: num('start'), duration_s: num('duration'), local_start: (q.get('local') || '').slice(0, 19) || null, filename: `${rid}.fit`,
+          kind: q.get('kind') === 'virtual' ? 'virtual' : 'indoor' };
         const services = q.get('services') ? q.get('services').split(',') : null;
         return send(res, 200, await h.upload(rid, fit, meta, services));
       }

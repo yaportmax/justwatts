@@ -1,8 +1,13 @@
-"""Device hub: the server owns the trainer and HR strap, so a page reload never drops them.
+"""Device hub: the server owns the trainer, power meter and HR strap, so a page reload never drops them.
 
-Bluetooth runs in its own asyncio thread via `bleak` (optional extra [ble]). The hub remembers the
-last devices in <data>/devices.json and reconnects to them at startup and after any drop, forever,
-until the user disconnects. Set JUSTWATTS_BLE=off to disable Bluetooth entirely (tests do).
+Bluetooth runs in its own asyncio thread via `bleak`. ANT+ sensors (power meter, HR strap) go through a
+USB stick in its own thread (`antradio.py`, optional extra [ant]). The hub remembers the last devices in
+<data>/devices.json and reconnects to them at startup and after any drop, forever, until the user
+disconnects. Set JUSTWATTS_BLE=off / JUSTWATTS_ANT=off to disable either radio (tests do).
+
+Sources: the trainer, the power meter and the strap each keep their own latest values. For power,
+cadence and HR the hub picks one source (the rider's choice in settings `src`, falling back to any other
+source that is still sending) and writes it into `r`, the readings the engine shows and records.
 """
 from __future__ import annotations
 
@@ -15,7 +20,14 @@ import time
 from pathlib import Path
 from typing import Any, Callable
 
+from . import ant as antp
 from . import ftms
+from .antradio import AntRadio, StickError
+from .antradio import enabled_by_env as ant_enabled_by_env
+
+# what each reading can come from, in "auto" order, and how long a value stays fresh
+FIELDS = {"power": (("trainer", "power"), 3.0), "cadence": (("power", "trainer"), 3.0), "hr": (("hr", "trainer"), 5.0)}
+SOURCE_LABEL = {"trainer": "Trainer", "power": "Power meter", "hr": "Heart rate"}
 
 
 def ble_enabled_by_env() -> bool:
@@ -33,7 +45,7 @@ class ShifterLocked(Exception):
 
 SHIFTER_LOCKED = ("Zwift Ride locked. Open the Zwift app (free login), pair the Ride there, close Zwift, "
                   "then it connects here for about 24 hours.")
-KINDS = ("trainer", "hr", "shifter")
+KINDS = ("trainer", "hr", "shifter", "power")
 
 
 class Readings:
@@ -50,13 +62,29 @@ class Readings:
 class DeviceHub:
     def __init__(self, store: Path | None = None, ble_enabled: bool | None = None, ble: Any = None,
                  clock: Callable[[], float] = time.monotonic, log: Callable[[str], None] | None = None,
-                 backoff: float = 1.0, cp_timeout: float = 1.5):
+                 backoff: float = 1.0, cp_timeout: float = 1.5, ant_enabled: bool | None = None,
+                 ant_transport: Callable[[], Any] | None = None, trace: Any = None):
         self.store = store
+        # the rider's own names for devices, by address (kept in devices.json; shown everywhere, recorded with rides)
+        self.names: dict[str, str] = {str(k): str(v) for k, v in ((self._load().get("names") or {}).items()) if v}
+        self.trace = trace  # DeviceTrace: every byte in and out, local file (--debug-devices or the Settings switch)
+        self.trace_forced = False  # on from the command line: the page cannot turn it off
         self.ble_enabled = ble_enabled_by_env() if ble_enabled is None else ble_enabled
         self._ble = ble  # injectable module with BleakClient / BleakScanner (tests pass a fake)
         self.clock = clock
-        self.log = log or (lambda m: None)
+        say = log or (lambda m: None)
+
+        def log_(m):  # the hub's own messages go in the debug log too, so the bytes read in context
+            tr = self.trace
+            if tr is not None:
+                tr.note(m)
+            say(m)
+        self.log = log_
         self.r = Readings()
+        # each source's latest values and when they came: {"v": {field: value}, "t": {field: time}}
+        self.src: dict[str, dict] = {k: {"v": {}, "t": {}} for k in ("trainer", "power", "hr")}
+        self.used: dict[str, str | None] = {"power": None, "cadence": None, "hr": None}  # where each reading comes from now
+        self.settings: Callable[[], dict] = lambda: {}  # the server hands over its settings (the rider's `src` picks)
         self.mode = "none"  # none | wait | ble | sim
         self.sim_w = None  # simulated rider power; None follows the target
         self.trainer: dict | None = None  # {address, name}
@@ -65,6 +93,19 @@ class DeviceHub:
         self.hr_state: str | None = None  # connecting | waiting_heartbeat | connected
         self.shifter: dict | None = None  # Zwift Ride (left controller)
         self.shifter_state: str | None = None  # connecting | connected | locked
+        self.power: dict | None = None  # power meter {address, name, transport?}
+        self.power_state: str | None = None  # connecting | connected
+        self.ant_enabled = ant_enabled_by_env() if ant_enabled is None else ant_enabled
+        self._ant_transport = ant_transport
+        self._radio: AntRadio | None = None
+        self._decoders: dict[str, Any] = {}
+        self._crank = ftms.CrankCadence()
+        self.calibration: dict | None = None  # last power meter zero offset request and its answer
+        self.tproto: str | None = None  # trainer protocol: ftms | wahoo (KICKR before FTMS) | cps (power only, no control)
+        self._wahoo_rider: bytes | None = None  # last simulation setup sent to a Wahoo trainer
+        self._wahoo_wait: tuple[int, asyncio.Future] | None = None  # (opcode, its answer) while a command must settle first
+        self._fec_wind: bytes | None = None     # last wind page sent to a Tacx FE-C trainer
+        self._tcrank, self._twheel = ftms.CrankCadence(), ftms.WheelSpeed()
         self.gear = ftms.NEUTRAL_GEAR   # virtual gear, applied to grade commands
         self.shift_net = 0              # shifter presses while not riding by grade: the engine turns them into +/-
         self._held = 0                  # Zwift Ride buttons held in the last report
@@ -77,8 +118,11 @@ class DeviceHub:
         self._tclient = None
         self._hclient = None
         self._sclient = None
-        self._wanted = {"trainer": False, "hr": False, "shifter": False}
+        self._pclient = None
+        self._wanted = {"trainer": False, "hr": False, "shifter": False, "power": False}
         self._tasks: dict[str, asyncio.Task] = {}
+        self._started = False
+        self._dormant: dict[str, dict] = {}  # remembered devices whose radio is off: kept in devices.json, not used
         self.backoff = backoff        # scales every reconnect/retry delay (tests use a tiny value)
         self.cp_timeout = cp_timeout  # seconds to wait for a control point indication
         self.reassert_s = 10.0        # resend the current target this often: heals lost or misreported writes
@@ -101,32 +145,48 @@ class DeviceHub:
         return self._ble
 
     def start(self) -> None:
-        """Start the BLE thread and reconnect to remembered devices."""
-        if not self.ble_enabled or self._thread:
+        """Start the BLE thread and reconnect to remembered devices (ANT+ ones through the stick)."""
+        if self._started or (not self.ble_enabled and not self.ant_enabled):
             return
-        self._loop = asyncio.new_event_loop()
-        self._thread = threading.Thread(target=self._loop.run_forever, name="ble", daemon=True)
-        self._thread.start()
+        self._started = True
+        if self.ble_enabled:
+            self._loop = asyncio.new_event_loop()
+            self._thread = threading.Thread(target=self._loop.run_forever, name="ble", daemon=True)
+            self._thread.start()
         saved = self._load()
         for kind in KINDS:
-            if saved.get(kind):
-                setattr(self, kind, saved[kind])
-                self._wanted[kind] = True
-                if kind == "trainer":
-                    self.mode = "wait"  # before spawning: a fast connect must not be overwritten
-                elif kind == "hr":
-                    self.hr_state = "connecting"
-                else:
-                    self.shifter_state = "connecting"
+            info = saved.get(kind)
+            if not info:
+                continue
+            is_ant = self._is_ant(info)
+            if (is_ant and not self.ant_enabled) or (not is_ant and not self.ble_enabled):
+                self._dormant[kind] = info  # e.g. --no-ble: forget nothing, connect nothing
+                continue
+            setattr(self, kind, info)
+            self._wanted[kind] = True
+            self._set_state(kind, "connecting")
+            if is_ant:
+                self._ant_want(kind)
+            else:
                 self._spawn(kind)
 
+    def set_trace(self, trace: Any) -> None:
+        """Turn the device debug log on (a DeviceTrace) or off (None)."""
+        old, self.trace = self.trace, trace
+        if old is not None and old is not trace:
+            old.close()
+
     def stop(self) -> None:
+        if self._radio:
+            self._radio.stop()
+        if self.trace is not None:
+            self.trace.close()
         if self._loop:
             async def close():
                 for t in list(self._tasks.values()):
                     t.cancel()
                 self._tasks.clear()
-                for c in (self._tclient, self._hclient, self._sclient):
+                for c in (self._tclient, self._hclient, self._sclient, self._pclient):
                     try:
                         if c is not None:
                             await c.disconnect()
@@ -139,6 +199,7 @@ class DeviceHub:
             self._loop.call_soon_threadsafe(self._loop.stop)
             self._thread = None
             self._loop = None
+        self._started = False
 
     def _run(self, coro, timeout: float):
         if not self._loop:
@@ -156,7 +217,8 @@ class DeviceHub:
         if not self.store:
             return
         self.store.parent.mkdir(parents=True, exist_ok=True)
-        data = {k: getattr(self, k) if self._wanted[k] else None for k in KINDS}
+        data = {k: getattr(self, k) if self._wanted[k] else self._dormant.get(k) for k in KINDS}
+        data["names"] = self.names
         tmp = self.store.with_suffix(".tmp")
         tmp.write_text(json.dumps(data), encoding="utf-8")
         os.replace(tmp, self.store)
@@ -167,15 +229,110 @@ class DeviceHub:
         hr_on = bool(self.r.hr_src) and now - self.r.hr_last < 5
         return {"trainer": self.mode, "trainer_name": (self.trainer or {}).get("name") if self.mode != "sim" else "Simulated",
                 "trainer_address": (self.trainer or {}).get("address"),
+                "trainer_protocol": self.tproto if self.mode == "ble" else None,
+                "debug_log": str(self.trace.folder) if self.trace is not None else None,
+                "debug_forced": self.trace_forced,
+                "trainer_control": self.tproto != "cps" if self.mode == "ble" else None,
                 "hr": self.r.hr_src if hr_on else None, "hr_name": (self.hr or {}).get("name"),
                 "hr_connected": self.hr_connected, "hr_waiting": bool(self.r.hr_src) and not hr_on,
                 "hr_state": self.hr_state if self.hr else None, "sim_w": self.sim_w,
+                "hr_transport": self._transport(self.hr) if self._wanted["hr"] else None,
                 "shifter_name": (self.shifter or {}).get("name") if self._wanted["shifter"] else None,
                 "shifter_state": self.shifter_state if self._wanted["shifter"] else None,
+                "power_name": (self.power or {}).get("name") if self._wanted["power"] else None,
+                "power_state": self.power_state if self._wanted["power"] else None,
+                "power_transport": self._transport(self.power) if self._wanted["power"] else None,
+                "sources": self.sources(), "calibration": self.calibration,
+                "device_names": {k: (getattr(self, k) or {}).get("device_name") or (getattr(self, k) or {}).get("name")
+                                 for k in KINDS if self._wanted[k] and getattr(self, k)},
+                "ant": self._radio.status() if self._radio else {"state": "off", "error": None, "stick": None},
+                "ant_enabled": self.ant_enabled,
                 "gear": self.gear, "ble": self.ble_enabled, "error": self.error}
 
+    def sources(self) -> dict:
+        """What each connected source sends now, which one each reading uses, and the rider's picks."""
+        now = self.clock()
+        out = []
+        for sid, live in (("trainer", self.mode in ("ble", "wait")), ("power", self._wanted["power"]), ("hr", self._wanted["hr"])):
+            if not live:
+                continue
+            info = {"trainer": self.trainer, "power": self.power, "hr": self.hr}[sid] or {}
+            st = self.src[sid]
+            vals = {}
+            for f, v in st["v"].items():
+                win = FIELDS[f][1] if f in FIELDS else 3.0
+                fresh = now - st["t"].get(f, -1e9) < win
+                vals[f] = None if not fresh else round(v, 1) if f == "speed" else round(v)
+            state = {"trainer": "connected" if self.mode == "ble" else "connecting", "power": self.power_state,
+                     "hr": self.hr_state}[sid]
+            out.append({"id": sid, "label": SOURCE_LABEL[sid], "name": info.get("name"),
+                        "transport": self._transport(info) if info else "ble", "state": state, "values": vals})
+        picks = self.picks()
+        return {"list": out, "used": dict(self.used), "pick": picks,
+                "fallback": {f: picks[f] != "auto" and self.used.get(f) not in (None, picks[f]) for f in FIELDS}}
+
+    def source_name(self, sid: str) -> str:
+        """'Zwift Hub', 'ANT+ power meter 12345 (ANT+)': a source as the ride's sensor list shows it."""
+        if sid == "trainer" and self.mode == "sim":
+            return "Simulated"
+        info = {"trainer": self.trainer, "power": self.power, "hr": self.hr}.get(sid) or {}
+        name = info.get("name") or SOURCE_LABEL.get(sid, sid)
+        return f"{name} (ANT+)" if self._is_ant(info) and "ANT+" not in name else name
+
+    def picks(self) -> dict:
+        """The rider's source per reading: 'auto' or a source id (settings `src`)."""
+        try:
+            raw = (self.settings() or {}).get("src") or {}
+        except Exception:  # noqa: BLE001
+            raw = {}
+        return {f: raw.get(f) if raw.get(f) in FIELDS[f][0] else "auto" for f in FIELDS}
+
     def scan(self, kind: str = "trainer", timeout: float = 5.0) -> list[dict]:
-        svc = ftms.FTMS_SERVICE if kind == "trainer" else ftms.HR_SERVICE
+        """Nearby devices, under the rider's own names where they gave one (`device_name` keeps the device's)."""
+        out = self._scan_any(kind, timeout)
+        for d in out:
+            own = self.names.get(d.get("address"))
+            if own:
+                d["device_name"], d["name"] = d.get("name"), own
+        return out
+
+    def _scan_any(self, kind: str = "trainer", timeout: float = 5.0) -> list[dict]:
+        """Nearby devices of this kind. Heart rate and power list Bluetooth and ANT+ sensors together;
+        if one radio fails the other's results still come back (the failure is in `scan_errors`)."""
+        self.scan_errors: list[str] = []
+        if kind not in ("hr", "power"):
+            return self._scan_ble(kind, timeout)
+        results: dict[str, list] = {}
+
+        def ant_scan():
+            try:
+                results["ant"] = self._scan_ant(kind, timeout)
+            except Exception as e:  # noqa: BLE001
+                results["ant_err"] = str(e)
+        t = None
+        if self.ant_enabled:
+            t = threading.Thread(target=ant_scan, name="ant-scan", daemon=True)
+            t.start()
+        ble_err = None
+        out: list[dict] = []
+        if self.ble_enabled:
+            try:
+                out += self._scan_ble(kind, timeout)
+            except Exception as e:  # noqa: BLE001
+                ble_err = str(e) or type(e).__name__
+        if t:
+            t.join(timeout + 10)
+        out += results.get("ant", [])
+        if ble_err:
+            self.scan_errors.append(f"Bluetooth: {ble_err}")
+        if results.get("ant_err"):
+            self.scan_errors.append(f"ANT+: {results['ant_err']}")
+        if not out and self.scan_errors and (not self.ble_enabled or ble_err) and (not self.ant_enabled or results.get("ant_err")):
+            raise RuntimeError("; ".join(self.scan_errors))
+        return out
+
+    def _scan_ble(self, kind: str, timeout: float) -> list[dict]:
+        svc = {"trainer": ftms.FTMS_SERVICE, "hr": ftms.HR_SERVICE, "power": ftms.CPS_SERVICE}.get(kind)
         ble = self.ble_module()
 
         def is_left_ride(adv, uuids) -> bool:
@@ -189,48 +346,91 @@ class DeviceHub:
             out = []
             for dev, adv in found.values():
                 uuids = [u.lower() for u in (adv.service_uuids or [])]
-                if (is_left_ride(adv, uuids) if kind == "shifter" else svc in uuids):
-                    out.append({"address": dev.address, "name": dev.name or adv.local_name or dev.address,
-                                "rssi": getattr(adv, "rssi", None)})
+                name = dev.name or adv.local_name or ""
+                note = None
+                if kind == "trainer" and svc not in uuids:
+                    # trainers before FTMS: a KICKR (Wahoo control in its Cycling Power service), or power only
+                    if ftms.TACX_SERVICE in uuids:
+                        note = "Tacx FE-C"
+                    elif ftms.CPS_SERVICE in uuids or name.upper().startswith(("KICKR", "WAHOO KICKR")):
+                        note = "Wahoo or power only" if ftms.CPS_SERVICE in uuids else "Wahoo"
+                    else:
+                        continue
+                elif kind == "trainer":
+                    note = "FTMS"
+                if (is_left_ride(adv, uuids) if kind == "shifter" else (svc in uuids or note)):
+                    d = {"address": dev.address, "name": name or dev.address,
+                         "rssi": getattr(adv, "rssi", None)}
+                    if note:
+                        d["note"] = note
+                    if kind in ("hr", "power"):
+                        d["transport"] = "ble"
+                    out.append(d)
+                if self.trace is not None:
+                    self.trace.note(f"scan {kind}: {dev.address} {name!r} rssi={getattr(adv, 'rssi', None)} "
+                                    f"services={sorted(uuids)} kept={bool(out) and out[-1]['address'] == dev.address}")
             return sorted(out, key=lambda d: -(d["rssi"] or -999))
         return self._run(go(), timeout + 10)
 
+    def _scan_ant(self, kind: str, timeout: float) -> list[dict]:
+        label = {"hr": "ANT+ heart rate", "power": "ANT+ power meter"}[kind]
+        found = self._ant().scan(kind, timeout)
+        return [{"address": d["address"], "name": f"{label} {d['number']}", "rssi": None, "transport": "ant"}
+                for d in sorted(found, key=lambda d: d["number"])]
+
     def connect(self, kind: str, address: str, name: str | None = None) -> None:
         """Remember and connect. Returns once the first attempt finishes (reconnects continue in background)."""
+        address = str(address)
+        is_ant = address.startswith("ant:")
+        if is_ant:
+            if kind not in ("hr", "power"):
+                raise RuntimeError("ANT+ works for heart rate straps and power meters")
+            cid = antp.parse_address(address)
+            if not cid or cid[0] != antp.DEVICE_TYPES[kind]:
+                raise RuntimeError(f"not an ANT+ {kind} address: {address}")
+            if not self.ant_enabled:
+                raise RuntimeError("ANT+ is disabled (JUSTWATTS_ANT=off)")
         if kind == "trainer" and self.mode == "sim":
             self.set_sim(False)
-        info = {"address": address, "name": name or address}
+        if self._wanted[kind]:
+            self._drop_link(kind)  # a new device for this kind replaces the old one (maybe on the other radio)
+        own = name or address
+        info = {"address": address, "name": self.names.get(address) or own, "device_name": own}
+        if is_ant:
+            info["transport"] = "ant"
         setattr(self, kind, info)
         self._wanted[kind] = True
+        self._dormant.pop(kind, None)
         self._save()
-        if kind == "trainer":
-            self.mode = "wait"
-        elif kind == "hr":
-            self.hr_state = "connecting"
-        else:
-            self.shifter_state = "connecting"
+        self._set_state(kind, "connecting")
         self.error = None
-        self._spawn(kind)
+        if is_ant:
+            self._ant_want(kind)
+        else:
+            self._spawn(kind)
+
+    def rename(self, kind: str, name: str) -> dict:
+        """The rider's own name for the connected device of this kind; empty puts its own name back."""
+        info = getattr(self, kind, None)
+        if not info or not self._wanted.get(kind):
+            raise RuntimeError(f"no {kind} connected")
+        name = " ".join(str(name or "").split())[:40]
+        addr = info["address"]
+        info.setdefault("device_name", info.get("name") or addr)
+        if name and name != info["device_name"]:
+            self.names[addr] = name
+            info["name"] = name
+        else:
+            self.names.pop(addr, None)
+            info["name"] = info["device_name"]
+        self._save()
+        return {"name": info["name"], "device_name": info["device_name"]}
 
     def disconnect(self, kind: str) -> None:
         self._wanted[kind] = False
+        self._dormant.pop(kind, None)
         self._save()
-        task = self._tasks.pop(kind, None)
-        client = self._client(kind)
-
-        async def go():
-            if task:
-                task.cancel()
-            if client is not None:
-                try:
-                    await client.disconnect()
-                except Exception:  # noqa: BLE001
-                    pass
-        if self._loop:
-            try:
-                self._run(go(), 10)
-            except Exception:  # noqa: BLE001
-                pass
+        self._drop_link(kind)
         if kind == "trainer":
             self._tclient = None
             if self.mode != "sim":
@@ -242,12 +442,72 @@ class DeviceHub:
             self._sclient = None
             self.shifter_state = None
             self._held = 0
+        elif kind == "power":
+            self._pclient = None
+            self.power_state = None
+            self.calibration = None
         else:
             self._hclient = None
             self.hr_connected = False
             self.hr_state = None
             if self.r.hr_src not in ("hub", "sim"):
                 self.r.hr_src = None
+        if kind in self.src:
+            self.src[kind] = {"v": {}, "t": {}}
+        if kind in ("power", "hr", "trainer"):
+            self._merge()
+
+    def _drop_link(self, kind: str) -> None:
+        """Stop the current link for this kind, on whichever radio it runs."""
+        if self._radio and kind in ("hr", "power"):
+            self._radio.set(kind, None)
+            self._decoders.pop(kind, None)
+        task = self._tasks.pop(kind, None)
+        client = self._client(kind)
+
+        async def go():
+            if task:
+                task.cancel()
+            if client is not None:
+                try:
+                    await client.disconnect()
+                except Exception:  # noqa: BLE001
+                    pass
+        if self._loop and (task or client is not None):
+            try:
+                self._run(go(), 10)
+            except Exception:  # noqa: BLE001
+                pass
+        self._set_client(kind, None)
+
+    def calibrate(self) -> dict:
+        """Ask the power meter for a zero offset (ANT+ only). The answer shows in status()['calibration']."""
+        if not self._wanted["power"] or not self._is_ant(self.power):
+            raise RuntimeError("Calibration works with an ANT+ power meter")
+        if self.power_state != "connected":
+            raise RuntimeError("The power meter is not connected yet")
+        self.calibration = {"state": "pending", "at": time.time()}
+        self._ant().send_ack("power", antp.calibration_request())
+        return self.calibration
+
+    @staticmethod
+    def _is_ant(info: dict | None) -> bool:
+        return bool(info) and (info.get("transport") == "ant" or str(info.get("address", "")).startswith("ant:"))
+
+    def _transport(self, info: dict | None) -> str:
+        return "ant" if self._is_ant(info) else "ble"
+
+    def _set_state(self, kind: str, state: str | None) -> None:
+        if kind == "trainer":
+            if self.mode != "sim":
+                self.mode = "wait" if state == "connecting" else self.mode
+        elif kind == "hr":
+            self.hr_state = state
+            self.hr_connected = state == "connected"
+        elif kind == "power":
+            self.power_state = state
+        else:
+            self.shifter_state = state
 
     def set_sim(self, on: bool, w=...) -> None:
         r = self.r
@@ -297,10 +557,10 @@ class DeviceHub:
             self.shift_net += steps
 
     def _client(self, kind: str):
-        return {"trainer": self._tclient, "hr": self._hclient, "shifter": self._sclient}[kind]
+        return {"trainer": self._tclient, "hr": self._hclient, "shifter": self._sclient, "power": self._pclient}[kind]
 
     def _set_client(self, kind: str, c) -> None:
-        setattr(self, {"trainer": "_tclient", "hr": "_hclient", "shifter": "_sclient"}[kind], c)
+        setattr(self, {"trainer": "_tclient", "hr": "_hclient", "shifter": "_sclient", "power": "_pclient"}[kind], c)
 
     # ---------- BLE internals (run on the BLE loop) ----------
     def _spawn(self, kind: str) -> None:
@@ -328,7 +588,8 @@ class DeviceHub:
                 wake.clear()
                 continue
             try:
-                await {"trainer": self._connect_trainer, "hr": self._connect_hr, "shifter": self._connect_shifter}[kind]()
+                await {"trainer": self._connect_trainer, "hr": self._connect_hr, "shifter": self._connect_shifter,
+                       "power": self._connect_power}[kind]()
                 tries = 0
                 self.error = None
             except asyncio.CancelledError:
@@ -351,6 +612,8 @@ class DeviceHub:
                     self.hr_state = "connecting"
                 if kind == "shifter":
                     self.shifter_state = "connecting"
+                if kind == "power":
+                    self.power_state = "connecting"
                 delay = min(10.0, 0.5 * 2 ** min(tries, 5)) * (0.75 + 0.5 * random.random())
                 await asyncio.sleep(delay * self.backoff)
 
@@ -382,18 +645,53 @@ class DeviceHub:
                 self._held = 0
                 if self._wanted["shifter"]:
                     self.shifter_state = "connecting"
+            elif kind == "power":
+                if self._wanted["power"]:
+                    self.power_state = "connecting"
             else:
                 self.hr_connected = False
                 if self._wanted["hr"]:
                     self.hr_state = "connecting"
         return cb
 
+    def _new_client(self, ble: Any, kind: str, address: str) -> Any:
+        """A Bluetooth client whose notifications and writes go to the device debug log while it is on."""
+        c = ble.BleakClient(address, disconnected_callback=self._lost(kind), timeout=15)
+        dev = f"{kind}:{address}"
+        notify, write = c.start_notify, c.write_gatt_char
+
+        def short(char: Any) -> str:
+            u = str(getattr(char, "uuid", char)).lower()
+            return u[4:8] if u.startswith("0000") and u.endswith("-0000-1000-8000-00805f9b34fb") else u[:8]
+
+        async def start_notify(char, cb, *a, **kw):
+            ch = short(char)
+
+            def logged(sender, data):
+                tr = self.trace
+                if tr is not None:
+                    tr.write("IN", dev, ch, data)
+                return cb(sender, data)
+            return await notify(char, logged, *a, **kw)
+
+        async def write_gatt_char(char, data, *a, **kw):
+            tr = self.trace
+            if tr is not None:
+                tr.write("OUT", dev, short(char), data)
+            return await write(char, data, *a, **kw)
+        c.start_notify, c.write_gatt_char = start_notify, write_gatt_char
+        return c
+
     async def _connect_trainer(self) -> None:
         ble = self.ble_module()
         await self._teardown("trainer")
-        c = ble.BleakClient(self.trainer["address"], disconnected_callback=self._lost("trainer"), timeout=15)
+        c = self._new_client(ble, "trainer", self.trainer["address"])
         self._tclient = c
         await c.connect()
+        proto = self._trainer_protocol(c)
+        if proto != "ftms":
+            return await self._connect_legacy(c, proto)
+        self.tproto = "ftms"
 
         def on_data(_s, data):
             if c is not self._tclient:
@@ -402,13 +700,8 @@ class DeviceHub:
                 d = ftms.parse_indoor_bike_data(data)
             except Exception:  # noqa: BLE001 - malformed packet
                 return
-            r = self.r
-            r.speed = d.get("speed_kmh", r.speed)
-            r.cadence = d.get("cadence", r.cadence)
-            r.power = d.get("power", r.power)
-            if d.get("hr") and (not r.hr_src or r.hr_src == "hub"):
-                r.hr, r.hr_last, r.hr_src = d["hr"], self.clock(), "hub"
-            r.last = self.clock()
+            vals = {"speed": d.get("speed_kmh"), "cadence": d.get("cadence"), "power": d.get("power"), "hr": d.get("hr") or None}
+            self._update("trainer", {k: v for k, v in vals.items() if v is not None})
 
         def on_cp(_s, data):
             if c is not self._tclient or not self._loop:
@@ -427,6 +720,165 @@ class DeviceHub:
         self.stats["connects"] += 1
         self.log(f"trainer connected: {self.trainer.get('name')}")
         await self._pump()
+
+    @staticmethod
+    def _trainer_protocol(c) -> str:
+        """FTMS when the trainer has it (or when the services are unknown); else Wahoo's own control in the
+        Cycling Power service (KICKR before FTMS); else Cycling Power alone: power and cadence, no control."""
+        svcs = getattr(c, "services", None)
+        if not svcs:
+            return "ftms"
+        uuids, chars = set(), set()
+        for sv in svcs:
+            uuids.add(str(sv.uuid).lower())
+            chars.update(str(ch.uuid).lower() for ch in getattr(sv, "characteristics", []) or [])
+        if not uuids:
+            return "ftms"
+        if ftms.FTMS_SERVICE in uuids:
+            return "ftms"
+        if ftms.TACX_SERVICE in uuids:
+            return "fec"
+        if ftms.WAHOO_TRAINER in chars:
+            return "wahoo"
+        if ftms.CPS_SERVICE in uuids:
+            return "cps"
+        raise RuntimeError("no trainer service (FTMS, Tacx FE-C, Wahoo or Cycling Power) on this device")
+
+    async def _connect_legacy(self, c, proto: str) -> None:
+        """A trainer without FTMS: data from Cycling Power; control (Wahoo) through Wahoo's characteristic."""
+        self.tproto = proto
+        self._tcrank, self._twheel = ftms.CrankCadence(), ftms.WheelSpeed()
+
+        def on_cps(_s, data):
+            if c is not self._tclient:
+                return
+            try:
+                d = ftms.parse_cycling_power(data)
+            except Exception:  # noqa: BLE001
+                return
+            now = self.clock()
+            vals = {"power": d["power"]}
+            if "crank" in d:
+                rpm = self._tcrank.feed(*d["crank"], now)
+                if rpm is not None:
+                    vals["cadence"] = rpm
+                elif self._tcrank.prev is not None and "cadence" in self.src["trainer"]["v"]:
+                    vals["cadence"] = self._tcrank.rpm
+            if "wheel" in d:
+                kmh = self._twheel.feed(*d["wheel"], now)
+                vals["speed"] = self._twheel.kmh if kmh is None else kmh
+            self._update("trainer", vals)
+
+        if proto == "fec":
+            parser = antp.Parser()
+
+            def on_fec(_s, data):
+                if c is not self._tclient:
+                    return
+                for mid, p in parser.feed(bytes(data)):
+                    if mid in (antp.MSG_BROADCAST, antp.MSG_ACKNOWLEDGED) and len(p) >= 9:
+                        d = ftms.parse_fec_page(bytes(p[1:9]))
+                        vals = {"power": d.get("power"), "cadence": d.get("cadence"), "speed": d.get("speed_kmh"), "hr": d.get("hr")}
+                        vals = {k: v for k, v in vals.items() if v is not None}
+                        if vals:
+                            self._update("trainer", vals)
+            await c.start_notify(ftms.TACX_TX, on_fec)
+            self._fec_wind = None
+        else:
+            await c.start_notify(ftms.CPS_MEASUREMENT, on_cps)
+        if proto == "wahoo":
+            def on_answer(_s, data):  # command answers come as indications: 01 <opcode> = done
+                d = bytes(data)
+                self.stats["wahoo_answers"] = self.stats.get("wahoo_answers", 0) + 1
+                if d[:1] != b"\x01":
+                    self.log(f"KICKR answered {d.hex()} (not done)")
+                w = self._wahoo_wait
+                if w and len(d) >= 2 and d[1] == w[0] and not w[1].done():
+                    w[1].set_result(d[0] == 1)
+            await c.start_notify(ftms.WAHOO_TRAINER, on_answer)
+            try:  # some firmware wants the unlock; the rest ignore or refuse it
+                await asyncio.wait_for(c.write_gatt_char(ftms.WAHOO_TRAINER, ftms.WAHOO_UNLOCK, response=True), 5)
+            except Exception:  # noqa: BLE001
+                pass
+            self._wahoo_rider = None
+            for f in (ftms.wahoo_wheel(), ftms.wahoo_wind(0)):
+                await self._wahoo_write(f)
+        self._sent = None
+        if self.mode != "sim":
+            self.mode = "ble"
+        self.stats["connects"] += 1
+        how = {"wahoo": "Wahoo control", "fec": "Tacx FE-C"}.get(proto, "power only, no control")
+        self.log(f"trainer connected: {self.trainer.get('name')} ({how})")
+        await self._pump()
+
+    def _mass(self) -> float:
+        """Rider plus bike, for a Wahoo trainer's simulation (FTMS trainers use their own)."""
+        try:
+            w = float((self.settings() or {}).get("weight") or 0)
+        except (TypeError, ValueError):
+            w = 0.0
+        return (w if 30 <= w <= 200 else 75.0) + 9.0
+
+    async def _wahoo_write(self, data: bytes, retries: int = 3) -> bool:
+        """Write one Wahoo command with response; retry a failed write (KICKRs drop some)."""
+        for attempt in range(retries):
+            c = self._tclient
+            if c is None or not c.is_connected:
+                return False
+            self.stats["cp_writes"] += 1
+            if attempt:
+                self.stats["cp_retries"] += 1
+            try:
+                await asyncio.wait_for(c.write_gatt_char(ftms.WAHOO_TRAINER, data, response=True), 5)
+                return True
+            except Exception as e:  # noqa: BLE001
+                again = attempt + 1 < retries
+                self.log(f"Wahoo write {data.hex()} failed: {e}" + (" (trying again)" if again else ""))
+                await asyncio.sleep(0.3 * (attempt + 1) * self.backoff)
+        self.stats["cp_failures"] += 1
+        return False
+
+    async def _send_trainer(self, want: dict) -> bool:
+        if self.tproto == "cps":
+            return True  # no control on this trainer: nothing to send
+        if self.tproto == "fec":
+            for f in ftms.fec_commands(want, self.gear, self._fec_wind):
+                c = self._tclient
+                if c is None or not c.is_connected:
+                    return False
+                try:
+                    self.stats["cp_writes"] += 1
+                    await asyncio.wait_for(c.write_gatt_char(ftms.TACX_RX, f, response=False), 5)
+                except Exception as e:  # noqa: BLE001
+                    self.log(f"Tacx write failed: {e}")
+                    return False
+                if f[4] == 0x32:
+                    self._fec_wind = f
+            return True
+        if self.tproto == "wahoo":
+            for f in ftms.wahoo_commands(want, self.gear, self._mass(), self._wahoo_rider):
+                # the simulation setup switches the KICKR's mode: a grade sent before it answers is refused as busy
+                # (GATT error 0x80, seen on a 2015 KICKR), so wait for its answer, briefly, before the next frame
+                settle = f[0] == 0x43
+                if settle:
+                    self._wahoo_wait = (0x43, asyncio.get_running_loop().create_future())
+                try:
+                    if not await self._wahoo_write(f):
+                        return False
+                    if settle:
+                        try:
+                            await asyncio.wait_for(asyncio.shield(self._wahoo_wait[1]), 1.0 * self.backoff)
+                        except asyncio.TimeoutError:
+                            pass  # no answer: firmware that doesn't indicate; carry on
+                finally:
+                    if settle:
+                        self._wahoo_wait = None
+                if settle:
+                    self._wahoo_rider = f
+            if want.get("k") != "sim":
+                self._wahoo_rider = None  # back to grade later: the setup goes again (it starts simulation mode)
+            return True
+        return await self._cp(ftms.cp_command(want, self.gear))
 
     def _on_cp_response(self, v: bytes) -> None:
         """Response indication: 0x80, request opcode, result (0x01 success)."""
@@ -482,7 +934,7 @@ class DeviceHub:
     async def _connect_hr(self) -> None:
         ble = self.ble_module()
         await self._teardown("hr")
-        c = ble.BleakClient(self.hr["address"], disconnected_callback=self._lost("hr"), timeout=15)
+        c = self._new_client(ble, "hr", self.hr["address"])
         self._hclient = c
         await c.connect()
         name = self.hr.get("name") or "strap"
@@ -491,12 +943,10 @@ class DeviceHub:
             if c is not self._hclient:
                 return
             try:
-                self.r.hr = ftms.parse_hr_measurement(data)
+                hr = ftms.parse_hr_measurement(data)
             except Exception:  # noqa: BLE001
                 return
-            self.r.hr_last = self.clock()
-            if self.r.hr_src in (None, "hub", name):
-                self.r.hr_src = name
+            self._update("hr", {"hr": hr} if hr else {})
 
         self.hr_state = "connecting"
         try:
@@ -513,14 +963,15 @@ class DeviceHub:
             raise HRNotReady(f"strap found, waiting for heartbeat ({e})") from None
         self.hr_connected = True
         self.hr_state = "connected"
-        self.r.hr_src = name
+        if self.mode != "sim":
+            self.r.hr_src = name
         self.log(f"HR connected: {name}")
 
     async def _connect_shifter(self) -> None:
         """Zwift Ride: subscribe, then write "RideOn"; button reports arrive as notifications."""
         ble = self.ble_module()
         await self._teardown("shifter")
-        c = ble.BleakClient(self.shifter["address"], disconnected_callback=self._lost("shifter"), timeout=15)
+        c = self._new_client(ble, "shifter", self.shifter["address"])
         self._sclient = c
         await c.connect()
         uuids = {str(s.uuid).lower() for s in (getattr(c, "services", None) or [])}
@@ -544,6 +995,135 @@ class DeviceHub:
         self.shifter_state = "connected"
         self.log(f"shifters connected: {self.shifter.get('name')}")
 
+    async def _connect_power(self) -> None:
+        """Bluetooth power meter (Cycling Power service): power, and cadence from the crank revolutions."""
+        ble = self.ble_module()
+        await self._teardown("power")
+        c = self._new_client(ble, "power", self.power["address"])
+        self._pclient = c
+        await c.connect()
+        self._crank = ftms.CrankCadence()
+
+        def on_power(_s, data):
+            if c is not self._pclient:
+                return
+            try:
+                d = ftms.parse_cycling_power(data)
+            except Exception:  # noqa: BLE001
+                return
+            vals = {"power": d["power"]}
+            if "crank" in d:
+                rpm = self._crank.feed(*d["crank"], self.clock())
+                if rpm is not None:
+                    vals["cadence"] = rpm
+                elif self._crank.prev is not None and "cadence" in self.src["power"]["v"]:
+                    vals["cadence"] = self._crank.rpm  # no new crank event in this notification: same cadence
+            self._update("power", vals)
+
+        await c.start_notify(ftms.CPS_MEASUREMENT, on_power)
+        self.power_state = "connected"
+        self.log(f"power meter connected: {self.power.get('name')}")
+
+    # ---------- ANT+ ----------
+    def _ant(self) -> AntRadio:
+        if not self.ant_enabled:
+            raise RuntimeError("ANT+ is disabled (JUSTWATTS_ANT=off)")
+        if self._radio is None:
+            def trace(d: str, b: bytes) -> None:
+                tr = self.trace
+                if tr is not None:
+                    tr.write(d, "ant", "stick", b)
+            self._radio = AntRadio(self._on_ant, self._on_ant_state, transport=self._ant_transport, log=self.log,
+                                   clock=self.clock, backoff=self.backoff, trace=trace)
+        return self._radio
+
+    def _ant_want(self, kind: str) -> None:
+        info = getattr(self, kind) or {}
+        cid = antp.parse_address(info.get("address", ""))
+        if not cid:
+            self.error = f"{kind}: bad ANT+ address {info.get('address')}"
+            return
+        dev_type, num, trans = cid
+        self._decoders[kind] = antp.decoder(dev_type)
+        self._ant().set(kind, (dev_type, num, trans))
+
+    def _on_ant(self, kind: str, page: bytes, now: float) -> None:
+        dec = self._decoders.get(kind)
+        if dec is None or not self._wanted.get(kind):
+            return
+        vals = dec.feed(page, now)
+        cal = vals.pop("calibration", None)
+        if cal is not None:
+            self.calibration = {"state": "done" if cal["ok"] else "failed", "offset": cal["offset"], "at": time.time()}
+            self.log(f"power meter calibration {'ok' if cal['ok'] else 'failed'}, offset {cal['offset']}")
+        self._update(kind, vals)
+
+    def _on_ant_state(self, kind: str, state: str) -> None:
+        if kind == "stick":
+            if state in ("missing", "access", "nobackend", "nolib"):
+                self.log(f"ANT+ stick: {state}")
+            return
+        if kind not in ("hr", "power") or not self._wanted.get(kind) or not self._is_ant(getattr(self, kind)):
+            return
+        self._set_state(kind, state)
+        if kind == "hr" and state == "connected" and self.mode != "sim":
+            self.r.hr_src = (self.hr or {}).get("name") or "strap"
+        if state == "connected":
+            self.log(f"{kind} connected over ANT+: {(getattr(self, kind) or {}).get('name')}")
+
+    # ---------- sources ----------
+    def _update(self, sid: str, vals: dict) -> None:
+        """New values from one source; then re-pick every reading."""
+        now = self.clock()
+        st = self.src[sid]
+        for k, v in vals.items():
+            st["v"][k] = v
+            st["t"][k] = now
+        self._merge(now)
+
+    def refresh(self) -> None:
+        """Re-pick the readings so a source that went quiet hands over (the engine calls this every tick).
+        Only needed with a power meter or strap: alone, the trainer's own data drives the readings."""
+        if self._wanted["power"] or self._wanted["hr"]:
+            self._merge()
+
+    def _merge(self, now: float | None = None) -> None:
+        if self.mode == "sim":
+            return  # the engine's simulated rider writes the readings itself
+        now = self.clock() if now is None else now
+        picks = self.picks()
+        r = self.r
+        latest = None
+        for f, (order, win) in FIELDS.items():
+            pick = picks[f]
+            cand = (pick,) + tuple(s for s in order if s != pick) if pick != "auto" else order
+            chosen = None
+            for sid in cand:
+                t = self.src[sid]["t"].get(f)
+                if t is not None and now - t < win:
+                    chosen = sid
+                    break
+            self.used[f] = chosen
+            if f == "hr":
+                if chosen:
+                    r.hr, r.hr_last = self.src[chosen]["v"]["hr"], self.src[chosen]["t"]["hr"]
+                    r.hr_src = "hub" if chosen == "trainer" else (self.hr or {}).get("name") or "strap"
+                continue
+            if chosen:
+                setattr(r, f, self.src[chosen]["v"][f])
+                t = self.src[chosen]["t"][f]
+                latest = t if latest is None else max(latest, t)
+            else:
+                setattr(r, f, 0)
+        tv = self.src["trainer"]
+        if "speed" in tv["t"] and now - tv["t"]["speed"] < 3.0:
+            r.speed = tv["v"]["speed"]
+            latest = tv["t"]["speed"] if latest is None else max(latest, tv["t"]["speed"])
+        else:
+            r.speed = 0
+        if latest is not None:
+            r.last = latest
+
     async def _recontrol(self) -> None:
         await self._cp(ftms.cp_request_control(), retries=2)
         self._sent = None
@@ -562,7 +1142,7 @@ class DeviceHub:
         ok = False
         try:
             want, key = self._want, self._key()
-            ok = await self._cp(ftms.cp_command(want, self.gear))
+            ok = await self._send_trainer(want)
             if ok:
                 self._sent = key
                 self._sent_at = self.clock()

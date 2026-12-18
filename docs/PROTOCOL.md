@@ -252,6 +252,43 @@ maps SteadyState, Ramp/Warmup/Cooldown, IntervalsT, FreeRide/MaxEffort.
   command is sent. A "control not permitted" response triggers a new control request and a resend.
 - Heart Rate service `0x180D`, measurement `0x2A37`.
 
+## Trainers without FTMS (local app)
+
+After connecting, the server picks the trainer's protocol from its GATT services: FTMS if present; else Wahoo's
+trainer characteristic `a026e005-0a7d-4ab3-97fa-f1500f9feb8b` in the Cycling Power service (KICKR before FTMS);
+else Cycling Power alone (power, cadence and speed, no control). `devices.trainer_protocol`: `ftms`, `fec`, `wahoo`, `cps`.
+
+- Tacx FE-C (service `6e40fec1-b5a3-f393-e0a9-e50e24dcca9e`, before Wahoo): ANT frames over BLE, data pages
+  `0x19` (cadence, 12-bit power) and `0x10` (speed, HR) notified on `...fec2`; commands are acknowledged-data frames on
+  channel 5 written to `...fec3` without response: target power `0x31` (0.25 W), track `0x33` (grade +200 % in
+  0.01 %, Crr in 5e-5), wind `0x32` (Cw x100, wind +127 km/h, drafting 100 %), basic resistance `0x30` (0.5 %).
+- Data: Cycling Power Measurement `0x2A63`: power, wheel revolutions (speed, 2.105 m), crank revolutions (cadence).
+- Wahoo commands (written with response, answers by indication; as GoldenCheetah's BT40Device): after connect,
+  optional unlock `20 EE FC`, wheel circumference `48 <u16 mm x10>`, wind `47 <u16 (m/s + 32.768) x1000>`. ERG
+  `42 <u16 W>`; level `41 <0..9>`; simulation setup `43 <u16 mass kg x100> <u16 Crr x10000> <u16 Cw kg/m x1000>`
+  (sent before the first grade and after ERG or level, and when the virtual gear changes Crr and Cw); grade
+  `46 <u16 (grade/100 + 1) x 32768>`. Virtual gears scale grade, Crr and Cw as for FTMS. After a simulation
+  setup the grade waits (up to 1 s) for its answer `01 43`: a 2015 KICKR refused a grade sent straight after
+  it as busy (GATT error `0x80`).
+
+## Power meters and sources
+
+- Bluetooth Cycling Power `0x1818`, measurement `0x2A63`: instantaneous power; cadence from the crank
+  revolution data (cumulative revolutions, last event time in 1/1024 s); the same event for 2 s reads 0 rpm.
+- ANT+ (USB stick, see [ANT.md](ANT.md)): Heart Rate (device type 120, period 8070) byte 7; Bicycle Power
+  (type 11, period 8182) page `0x10` (power from accumulated power / events, cadence byte 3), page `0x12`
+  crank torque (cadence from crank ticks and period when page `0x10` has none), page `0x01` calibration.
+  RF 57, network 0 with the ANT+ key from `openant`. Paired devices: `ant:<type>:<device number>:<transmission type>`.
+- `POST /api/devices` kinds: `trainer`, `hr`, `shifter`, `power`. `scan` for `hr` and `power` lists both
+  radios (`transport`: `ble` or `ant`) and returns `warnings` for a radio that failed. `calibrate` (kind
+  `power`) asks an ANT+ power meter for a zero offset; the answer is `devices.calibration`.
+- Sources: the trainer, the power meter and the strap each keep their own values. Settings `src`
+  (`{"power": "auto"|"trainer"|"power", "cadence": same, "hr": "auto"|"hr"|"trainer"}`) picks the source per
+  reading; auto is trainer then power meter for power, power meter then trainer for cadence, strap then
+  trainer for HR. A source that sent nothing for 3 s (HR 5 s) hands over to the next. `devices.sources` in
+  the state: `list` (each source, its state and fresh values), `used`, `pick`, `fallback`.
+- A ride keeps `sensors` (`{"cadence": ["P2M (ANT+)"], ...}`, in order of use) and logs `SENSORS` lines.
+
 ## Shifters (Zwift Ride)
 
 - Connect to the left controller only (manufacturer data company `0x094A`, first byte `0x08`; the right

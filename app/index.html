@@ -27,11 +27,12 @@
   <div class="conn" aria-label="Devices">
     <div class="side-h">Devices</div>
     <span class="pill off" id="srvState" style="display:none" aria-hidden="true" role="status">Server offline</span>
-    <div class="dev"><span class="pill"><i class="dot" id="tDot"></i><span id="tTxt">Trainer off</span></span><button id="btnTrainer" class="pri">Connect trainer</button></div>
+    <div class="dev"><span class="pill"><span class="tp" id="tDot"></span><span class="dtx"><span id="tTxt">Trainer</span><small class="dmeta" id="tMeta">Not connected</small></span></span><button id="btnTrainer" class="pri">Connect trainer</button></div>
     <div class="dev simrow" id="simRow" hidden><span class="pill">Power</span><button id="simDn" title="-10 W (,)">−</button><input id="simW" type="number" min="0" max="1500" step="5" inputmode="numeric" aria-label="Simulated power, watts"><span class="u">W</span><button id="simUp" title="+10 W (.)">+</button></div>
     <button class="simlink" id="btnSim" hidden title="Ride without a trainer: set the power yourself">No trainer? Simulate one</button>
-    <div class="dev"><span class="pill"><i class="dot" id="hDot"></i><span id="hTxt">HR off</span></span><button id="btnHR">Connect HR</button></div>
-    <div class="dev"><span class="pill" title="Zwift Ride: left shifter easier, right shifter harder"><i class="dot" id="zDot"></i><span id="zTxt">Shifters off</span></span><button id="btnShift">Connect</button></div>
+    <div class="dev"><span class="pill"><span class="tp" id="hDot"></span><span class="dtx"><span id="hTxt">Heart rate</span><small class="dmeta" id="hMeta">Not connected</small></span></span><button id="btnHR">Connect HR</button></div>
+    <div class="dev serveronly"><span class="pill" title="Power meter on the bike (Bluetooth or ANT+): cadence and power"><span class="tp" id="pmDot"></span><span class="dtx"><span id="pmTxt">Power meter</span><small class="dmeta" id="pmMeta">Not connected</small></span></span><button id="btnPM">Connect</button></div>
+    <div class="dev"><span class="pill" title="Zwift Ride: left shifter easier, right shifter harder"><span class="tp" id="zDot"></span><span class="dtx"><span id="zTxt">Shifters</span><small class="dmeta" id="zMeta">Not connected</small></span></span><button id="btnShift">Connect</button></div>
     <a class="getapp hint webonly" id="getApp" href="/download" style="margin-top:6px" hidden>Desktop app: more stable Bluetooth</a>
   </div>
   <div class="acct webonly" id="acctSlot"></div>
@@ -277,6 +278,7 @@
     <button data-set="set-athlete" class="on">Athlete</button>
     <button data-set="set-hr">Heart rate</button>
     <button data-set="set-ride">Ride</button>
+    <button data-set="set-sensors" class="serveronly">Sensors</button>
     <button data-set="set-uploads">Integrations</button>
     <button data-set="set-data" class="webonly">Your data</button>
     <button data-set="set-account" class="webonly" style="display:none">Account</button>
@@ -310,9 +312,21 @@
       <label class="srow"><span class="sl">Bike</span><span class="sc"><select id="lkBike"><option value="0">Grey</option><option value="1">Black</option><option value="2">White</option><option value="3">Red</option><option value="4">Blue</option></select></span></label>
       <label class="srow"><span class="sl">Cadence<small>Off: no readout, target or cues</small></span><span class="sc"><select id="cadOn"><option value="1">On</option><option value="0">Off</option></select></span></label>
       <div class="srow"><span class="sl">Cadence range</span><span class="sc"><input id="cadLo" type="number" min="40" max="120" aria-label="Cadence low"><span class="unit">to</span><input id="cadHi" type="number" min="40" max="130" aria-label="Cadence high"><span class="unit">rpm</span></span></div>
+      <label class="srow"><span class="sl">ERG lets go at low cadence<small>Under the first cadence for 2 s, ERG switches to a light load so you can spin back up; over the second for 1 s, it takes the target back.</small></span><span class="sc"><select id="ergRel"><option value="1">On</option><option value="0">Off</option></select><input id="ergLo" type="number" min="30" max="110" aria-label="Let go under (rpm)"><span class="unit">to</span><input id="ergHi" type="number" min="30" max="110" aria-label="Take back over (rpm)"><span class="unit">rpm</span></span></label>
+      <label class="srow"><span class="sl">ERG lead time<small>Targets go to the trainer this early, so a change is felt when the chart shows it. Auto measures your trainer.</small></span><span class="sc"><select id="ergLead"><option value="auto">Auto</option><option value="0">Off</option><option value="1">1 s</option><option value="2">2 s</option><option value="3">3 s</option><option value="4">4 s</option><option value="5">5 s</option><option value="6">6 s</option></select></span></label>
       <label class="srow"><span class="sl">After the last segment</span><span class="sc"><select id="afterWk"><option value="hold">Keep the last target</option><option value="grade0">Ride free, flat road</option></select></span></label>
       <label class="srow"><span class="sl">Beeps<small>3-2-1 before each segment</small></span><span class="sc"><select id="beeps"><option value="1">On</option><option value="0">Off</option></select></span></label>
       <label class="srow"><span class="sl">Distance in History<small>From the trainer's virtual speed. FIT files keep it.</small></span><span class="sc"><select id="virtDist"><option value="0">Virtual distance</option><option value="1">Hide</option></select></span></label>
+    </section>
+    <section class="sset serveronly" id="set-sensors">
+      <h2>Sensors</h2>
+      <div class="hint">What each connected device sends right now, and which one the ride shows and records. If the one you pick goes quiet, another takes over until it is back.</div>
+      <div class="srctab" id="srcTable"><div class="hint">No sensors connected.</div></div>
+      <label class="srow"><span class="sl">Power<small>ERG always holds the trainer's own power</small></span><span class="sc"><select id="srcPower"><option value="auto">Auto: trainer, else power meter</option><option value="trainer">Trainer</option><option value="power">Power meter</option></select></span></label>
+      <label class="srow"><span class="sl">Cadence</span><span class="sc"><select id="srcCadence"><option value="auto">Auto: power meter, else trainer</option><option value="power">Power meter</option><option value="trainer">Trainer</option></select></span></label>
+      <label class="srow"><span class="sl">Heart rate</span><span class="sc"><select id="srcHr"><option value="auto">Auto: strap, else trainer</option><option value="hr">Strap</option><option value="trainer">Trainer (relayed)</option></select></span></label>
+      <div class="srow"><span class="sl">ANT+ USB stick<small id="antTxt">Not in use</small></span><span class="sc"><button id="btnCal" title="Zero offset: unclip, crank arms still, no foot on the pedals">Calibrate power meter</button></span></div>
+      <div class="srow"><span class="sl"><label for="dbgOn">Device debug log</label><small id="dbgTxt">Every message to and from your devices, saved to a file on this computer. It is never uploaded.</small></span><span class="sc"><button id="dbgOpen" style="display:none">Show folder</button><select id="dbgOn"><option value="0">Off</option><option value="1">On</option></select></span></div>
     </section>
     <section class="sset" id="set-uploads">
       <h2>Integrations</h2>
@@ -366,6 +380,19 @@
     <button class="ftpopt" data-w="garmin"><b>Import from Garmin <span class="rec">Recommended</span></b><span>FTP, weight and heart rate zones from Garmin Connect.</span></button>
     <button class="ftpopt" data-w="settings"><b>Set FTP myself</b><span>Type in your FTP and weight in Settings.</span></button>
     <button class="ftpopt" data-w="defaults"><b>Use the defaults</b><span>FTP 200 W. Change it any time in Settings.</span></button>
+  </div>
+</div>
+<div class="modal" id="sensModal">
+  <div class="panel dlg" role="dialog" aria-labelledby="sensTitle">
+    <div class="dhead"><b id="sensTitle">Sensor</b><button id="sensClose" class="x" aria-label="Close"><svg viewBox="0 0 20 20" aria-hidden="true"><path d="M5 5l10 10M15 5L5 15"/></svg></button></div>
+    <div class="hint" id="sensSub"></div>
+    <div id="sensBody"></div>
+    <div class="dfoot">
+      <button id="sensDisc" class="ghost danger">Disconnect</button>
+      <span style="flex:1"></span>
+      <button id="sensChange">Change device</button>
+      <button id="sensDone" class="pri">Done</button>
+    </div>
   </div>
 </div>
 <div class="modal" id="devModal">

@@ -231,7 +231,7 @@ def test_intervals_connect_upload_duplicate(tmp_path):
     assert auth == "Basic " + base64.b64encode(f"API_KEY:{SECRET_KEY}".encode()).decode()
     res = c.upload(FIT, RideMeta("r-1", "Sweet spot", "NP 200 W", filename="r.fit"))
     assert res == {"activity_id": "i9", "url": "https://intervals.icu/activities/i9", "duplicate": False}
-    m, url, data, hd = h.calls[-1]
+    m, url, data, hd = next(c for c in h.calls if c[0] == "POST")
     q = urllib.parse.parse_qs(urllib.parse.urlsplit(url).query)
     assert q["name"] == ["Sweet spot"] and q["external_id"] == ["r-1"] and b'name="file"; filename="r.fit"' in data and FIT in data
     assert c.upload(FIT, RideMeta("r-1"))["duplicate"] is True
@@ -511,6 +511,16 @@ def test_garmin_question_then_defaults(tmp_path):
     assert rows["trainingpeaks"]["duplicate_warning"] == "Garmin already syncs to TrainingPeaks. Uploading to both makes duplicates."
     h.set_syncs_to([])
     assert h.list()[0]["recommended_reason"].startswith("Uploads here can sync")
+
+
+def test_forwarded_service_is_queued_to_fix_garmins_copy(tmp_path):
+    """Garmin forwards to intervals.icu: its job only ever updates Garmin's copy, so it runs with its own auto off.
+    TrainingPeaks has no way to update, so it is left alone."""
+    h, g, tpc, icuc = make_hub(tmp_path, garmin_linked=True)
+    h.set_syncs_to(["intervals", "trainingpeaks"])
+    h.set_auto("garmin", True)
+    assert not h.auto("intervals") and not h.auto("trainingpeaks")
+    assert h.after_ride("r1") == ["garmin", "intervals"]
 
 
 def test_connect_then_upload_this_ride_and_targets(tmp_path):

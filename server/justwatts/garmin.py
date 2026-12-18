@@ -114,6 +114,80 @@ class GarminLink:
             pass
         return info
 
+    def find_activity(self, start_ms: int | None, duration_s: float | None = None, tries: int = 6,
+                      wait_s: float = 5.0, sleep=None) -> int | None:
+        """The Garmin activity that matches a ride (start within 2 min, similar duration), among the newest
+        20, or None. Used before an upload (is it already there?) and after one: Garmin's upload answer often
+        has no activity id because it processes the file afterwards. tries=1 asks once."""
+        if not start_ms:
+            return None
+        import time
+
+        from .publish import best_match, parse_time_ms
+        sleep = sleep or time.sleep
+        for i in range(tries):
+            try:
+                acts = self.client().get_activities(0, 20) or []
+                hit = best_match(start_ms, duration_s, ((a.get("activityId"), parse_time_ms(a.get("startTimeGMT")),
+                                                         a.get("elapsedDuration") or a.get("duration")) for a in acts))
+                if hit:
+                    return hit
+            except Exception:  # noqa: BLE001 - try again below
+                self.reset()
+            if i < tries - 1:
+                sleep(wait_s)
+        return None
+
+    def finish(self, activity_id: int, name: str | None = None, image: Path | None = None,
+               type_dto: dict | None = None, description: str | None = None,
+               replace_any: bool = True) -> dict[str, Any]:
+        """Name the activity, set its type and description, attach a picture (unless it already has one).
+        The description replaces an existing one only with replace_any (an activity this upload made) or when it
+        is empty or Just Watts wrote it. Each part is best effort; a failure is reported, never raised."""
+        out: dict[str, Any] = {}
+        g = self.client()
+        fields: dict[str, Any] = {}
+        if name:
+            fields["activityName"] = name[:120]
+        if type_dto:
+            fields["activityTypeDTO"] = dict(type_dto)
+        if description:
+            if replace_any:
+                fields["description"] = description[:2000]
+            else:
+                from .strava import ours
+                try:
+                    cur = (g.get_activity(str(activity_id)) or {}).get("description")
+                except Exception:  # noqa: BLE001
+                    cur = "unknown"  # can't tell: leave it
+                if not str(cur or "").strip() or ours(cur):
+                    fields["description"] = description[:2000]
+        if fields:
+            try:
+                if hasattr(g, "update_activity"):  # garminconnect >= 0.3: one PUT, as the web editor sends
+                    g.update_activity(activity_id, fields)
+                else:
+                    g.set_activity_name(str(activity_id), fields.get("activityName") or "")
+                out["updated"] = sorted(fields)
+            except Exception as e:  # noqa: BLE001
+                out["update_error"] = str(e)[:200]
+        if image is not None and Path(image).is_file():
+            try:
+                has = g.get_activity_images(activity_id) if hasattr(g, "get_activity_images") else []
+                if has:
+                    out["image"] = "kept"  # already has a picture (ours from an earlier run, or the rider's)
+                elif hasattr(g, "upload_activity_image"):
+                    g.upload_activity_image(activity_id, str(image))
+                    out["image"] = True
+                else:  # older garminconnect: the same call the Connect web app makes
+                    url = f"/activity-service/activity/{activity_id}/image"
+                    data = Path(image).read_bytes()
+                    g.client.post("connectapi", url, files={"file": (Path(image).name, data, "image/png")}, api=True)
+                    out["image"] = True
+            except Exception as e:  # noqa: BLE001
+                out["image_error"] = str(e)[:200]
+        return out
+
 
 def interactive_login(tokens: Path) -> None:
     """One-time sign-in. Saves tokens for the server. Prompts on the terminal."""

@@ -67,6 +67,9 @@ No trainer? `justwatts simulate` starts a workout on the server's fake trainer; 
   FIT and TCX export, a share card (PNG) to download or share; weekly TSS, FTP history and best
   efforts.
 - **Uploads** (optional): Garmin Connect and Strava.
+- **Sensors**: a power meter (Bluetooth or ANT+) and an HR strap (Bluetooth or ANT+) next to the trainer.
+  Settings > Sensors shows what each one sends and picks the source of power, cadence and HR, for example
+  ERG on the trainer with cadence from the power meter. See [docs/ANT.md](docs/ANT.md).
 - **Crash-safe**: every second of the ride is fsync'd to disk; a crash, kill or restart resumes the ride.
 - The web version (justwatts.com) runs the same app with Bluetooth in the browser tab (Chrome or Edge).
 
@@ -106,8 +109,13 @@ their targets.
 |---|---|
 | Smart trainers with Bluetooth FTMS (service `0x1826`) | ERG, grade simulation, resistance level |
 | Tested | Zwift Hub (server Bluetooth, survives page reloads) |
+| Wahoo KICKR without FTMS (2014-2016, older firmware) | Local app: ERG, grade and level through Wahoo's own control in the Cycling Power service. Untested on hardware |
+| Tacx FE-C over Bluetooth (Neo, Flux, Vortex/Bushido Smart without FTMS) | Local app: ERG, grade, level through Tacx's FE-C service. Untested on hardware |
+| Trainers with only Cycling Power `0x1818` | Local app: power (and cadence, speed if sent); no control |
 | HR straps, Bluetooth Heart Rate service `0x180D` | Yes; trainer-relayed HR is used if no strap. Straps that hide the HR service until they feel a heartbeat (seen on a Wahoo TRACKR) show "waiting for heartbeat" and connect once you wet the contacts. |
-| ANT+ only devices | No |
+| Power meters | Bluetooth Cycling Power `0x1818`, or ANT+ through a USB stick (local app). Power and cadence |
+| ANT+ (local app, `pip install -e ".[ant]"`) | Power meters and HR straps through a Garmin/Dynastream USB stick. See [docs/ANT.md](docs/ANT.md) |
+| ANT+ trainers (FE-C) | No |
 
 Most current trainers (Wahoo, Tacx, Elite, Saris, JetBlack) expose FTMS; only the Zwift Hub has been
 tested so far. Resistance-level mode follows FTMS 1.0 and is untested on hardware.

@@ -67,6 +67,9 @@ No trainer? `justwatts simulate` starts a workout on the server's fake trainer; 
   FIT and TCX export, a share card (PNG) to download or share; weekly TSS, FTP history and best
   efforts.
 - **Uploads** (optional): Garmin Connect and Strava.
+- **Sensors**: a power meter (Bluetooth or ANT+) and an HR strap (Bluetooth or ANT+) next to the trainer.
+  Settings > Sensors shows what each one sends and picks the source of power, cadence and HR, for example
+  ERG on the trainer with cadence from the power meter. See [docs/ANT.md](docs/ANT.md).
 - **Crash-safe**: every second of the ride is fsync'd to disk; a crash, kill or restart resumes the ride.
 - The web version (justwatts.com) runs the same app with Bluetooth in the browser tab (Chrome or Edge).
 
@@ -106,8 +109,13 @@ their targets.
 |---|---|
 | Smart trainers with Bluetooth FTMS (service `0x1826`) | ERG, grade simulation, resistance level |
 | Tested | Zwift Hub (server Bluetooth, survives page reloads) |
+| Wahoo KICKR without FTMS (2014-2016, older firmware) | Local app: ERG, grade and level through Wahoo's own control in the Cycling Power service. Untested on hardware |
+| Tacx FE-C over Bluetooth (Neo, Flux, Vortex/Bushido Smart without FTMS) | Local app: ERG, grade, level through Tacx's FE-C service. Untested on hardware |
+| Trainers with only Cycling Power `0x1818` | Local app: power (and cadence, speed if sent); no control |
 | HR straps, Bluetooth Heart Rate service `0x180D` | Yes; trainer-relayed HR is used if no strap. Straps that hide the HR service until they feel a heartbeat (seen on a Wahoo TRACKR) show "waiting for heartbeat" and connect once you wet the contacts. |
-| ANT+ only devices | No |
+| Power meters | Bluetooth Cycling Power `0x1818`, or ANT+ through a USB stick (local app). Power and cadence |
+| ANT+ (local app, `pip install -e ".[ant]"`) | Power meters and HR straps through a Garmin/Dynastream USB stick. See [docs/ANT.md](docs/ANT.md) |
+| ANT+ trainers (FE-C) | No |
 
 Most current trainers (Wahoo, Tacx, Elite, Saris, JetBlack) expose FTMS; only the Zwift Hub has been
 tested so far. Resistance-level mode follows FTMS 1.0 and is untested on hardware.
@@ -156,8 +164,14 @@ plus an `X-HW: 1` header; the CLI uses a bearer token from a 0600 file. Details 
 | `JUSTWATTS_TOKEN` | from `<data>/token` | API token for the CLI |
 | `JUSTWATTS_GARMIN` | auto | `off` disables Garmin, `on` forces it for a non-default data dir |
 | `JUSTWATTS_BLE` | `on` | `off` disables Bluetooth |
+| `JUSTWATTS_ANT` | `on` | `off` disables the ANT+ stick |
+| `JUSTWATTS_DEBUG` | off | `devices` (or `serve --debug-devices`) logs every byte to and from the trainer, sensors and ANT+ stick to `<data>/debug/` |
 | `JUSTWATTS_STRAVA_RELAY` | justwatts.com | Strava token service for the shared app; `off` allows only your own API app |
 | `JUSTWATTS_STRAVA_CLIENT_ID` | `168528` | Strava client ID used with that token service |
+
+Logs stay on this computer. The event log (`<data>/live/events.log`, also kept with each ride) and the device
+debug log (`<data>/debug/`, last 5 files of at most 50 MB) are never uploaded, served or attached: uploads carry
+only the FIT file and a summary. To share a log, send the file yourself.
 
 Older `OPENSPIN_*` and `HW_*` names still work. An existing `~/.openspin` data dir keeps being used,
 and older data dirs move to `~/.justwatts` on first start.

@@ -27,26 +27,19 @@ export function drawBlocks(c, cw, ftp, X, Y, alpha, k, css, edge = 0) {
   }
 }
 
-/** Reduce samples to at most `maxPts` points: bucket means of power (3 s smoothed when not
- * decimated) and HR (buckets without HR break the line). Keeps a 3-hour ride cheap to draw. */
-export function decimate(smp, maxPts) {
-  const n = smp.length, power = [], hr = [];
-  if (n <= maxPts) {
-    let a0 = 0, a1 = 0, a2 = 0;
-    for (let i = 0; i < n; i++) {
-      a0 = a1; a1 = a2; a2 = smp[i][2];
-      const m = i === 0 ? a2 : i === 1 ? (a1 + a2) / 2 : (a0 + a1 + a2) / 3;
-      power.push([smp[i][1], m]);
-      hr.push(smp[i][4] > 0 ? [smp[i][1], smp[i][4]] : null);
-    }
-    return { power, hr };
-  }
-  const step = n / maxPts;
-  for (let b = 0; b < maxPts; b++) {
-    const i0 = Math.floor(b * step), i1 = Math.min(n, Math.floor((b + 1) * step));
-    if (i1 <= i0) continue;
+/** Reduce samples to at most `maxPts` points: power as a `win` s rolling mean (3 by default), then bucket
+ * means of that and of HR (buckets without HR break the line). Buckets are a fixed number of samples from
+ * the start, so a growing ride only changes its last point (moving edges made the whole line jitter every
+ * second on long rides). Display only: the recorded samples are never changed. */
+export function decimate(smp, maxPts, win = 3) {
+  const n = smp.length, power = [], hr = [], k = Math.max(1, Math.ceil(n / Math.max(1, maxPts)));
+  const sm = new Array(n);
+  let sum = 0;
+  for (let i = 0; i < n; i++) { sum += smp[i][2]; if (i >= win) sum -= smp[i - win][2]; sm[i] = sum / Math.min(i + 1, win); }
+  for (let i0 = 0; i0 < n; i0 += k) {
+    const i1 = Math.min(n, i0 + k);
     let ps = 0, hs = 0, hn = 0;
-    for (let i = i0; i < i1; i++) { ps += smp[i][2]; if (smp[i][4] > 0) { hs += smp[i][4]; hn++; } }
+    for (let i = i0; i < i1; i++) { ps += sm[i]; if (smp[i][4] > 0) { hs += smp[i][4]; hn++; } }
     const t = smp[i1 - 1][1];
     power.push([t, ps / (i1 - i0)]);
     hr.push(hn ? [t, hs / hn] : null);
@@ -77,7 +70,7 @@ export function drawChart(c, w, h, o, css) {
     c.save(); drawBlocks(c, o.cw, ftp, X, Y, 0.26, o.k, css, 0.9); c.restore();
     if (o.el != null) { c.save(); c.beginPath(); c.rect(L, 0, X(o.el) - L, h); c.clip(); drawBlocks(c, o.cw, ftp, X, Y, 0.34, o.k, css); c.restore(); }
   }
-  const pts = decimate(smp, Math.max(100, Math.round(pw * 2)));
+  const pts = decimate(smp, Math.max(100, Math.round(pw * 2)), o.smooth || 3);
   // a jump in ride time (an old skip, a resumed ride) is a gap, never a straight line across it
   const gapT = Math.max(5, pts.power.length > 1 ? 3 * (pts.power.at(-1)[0] - pts.power[0][0]) / (pts.power.length - 1) : 5);
   if (pts.hr.some(Boolean)) {
